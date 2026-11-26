@@ -2,8 +2,8 @@ schema = "reprobuild.solved-graph-lock.v3"
 
 [lock]
 platform = "amd64-linux"
-optimal = false
-inputs_digest = "fnv1a64:cbf29ce484222325"
-variants = []
-packages = []
-deps = [{ name = "codetracer-php-recorder", self = "true", coord_kind = "vcs", url = "https://github.com/metacraft-labs/codetracer-php-recorder", ref = "agents", revision = "8f61b1e20a2793f17ea903705ac6915b120186e2", integrity = "git-sha1:8f61b1e20a2793f17ea903705ac6915b120186e2", version = "", visibility = "public", participation = "", depends = "codetracer-trace-format-nim", tags = "" }, { name = "codetracer-trace-format-nim", coord_kind = "vcs", url = "https://github.com/metacraft-labs/codetracer-trace-format-nim", ref = "agents", revision = "25dd7ef8929cdbc19bc663af11fbfe50adcc0529", integrity = "git-sha1:25dd7ef8929cdbc19bc663af11fbfe50adcc0529", version = "", visibility = "public", participation = "", depends = "", tags = "" }]
+optimal = true
+inputs_digest = "fnv1a64:d3fcb2e767c72f0a"
+variants = [{ name = "toolPathsFile", value = "" }]
+packages = [{ name = "codetracer-trace-format-nim", version = "1.0.0", source = "codetracer-trace-format-nim", selection = "selected" }, { name = "codetracer_trace_format_nim", version = "0.1.0", source = "codetracer_trace_format_nim", selection = "selected" }, { name = "gcc", version = "12.0.0", source = "gcc", selection = "selected" }, { name = "nim", version = "2.2.0", source = "nim", selection = "selected" }, { name = "nimble", version = "1.0.0", source = "nimble", selection = "selected" }, { name = "pkg-config", version = "1.0.0", source = "pkg-config", selection = "selected" }, { name = "projectEnvironment", version = "0.1.0", source = "projectEnvironment", selection = "selected" }]
+deps = [{ name = "codetracer-php-recorder", self = "true", coord_kind = "vcs", url = "https://github.com/metacraft-labs/codetracer-php-recorder", revision = "bc218c7baff9e6ad9ac69f51a563bbc74dc65e4a", integrity = "git-sha1:bc218c7baff9e6ad9ac69f51a563bbc74dc65e4a", version = "", visibility = "public", participation = "", depends = "codetracer-trace-format-nim", tags = "" }, { name = "codetracer-trace-format-nim", coord_kind = "vcs", url = "https://github.com/metacraft-labs/codetracer-trace-format-nim", revision = "25dd7ef8929cdbc19bc663af11fbfe50adcc0529", integrity = "git-sha1:25dd7ef8929cdbc19bc663af11fbfe50adcc0529", version = "", visibility = "public", participation = "", depends = "", tags = "" }]

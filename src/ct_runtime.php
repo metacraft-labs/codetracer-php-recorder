@@ -2,7 +2,8 @@
 /**
  * CodeTracer Runtime Library for Instrumented PHP Code.
  *
- * Provides __ct_step, __ct_call, __ct_return, __ct_var functions
+ * Provides __ct_step, __ct_call, __ct_return, __ct_return_value and __ct_var
+ * functions
  * that write trace events. Uses PHP FFI to call the Rust trace writer
  * when available, with a pure-PHP JSON fallback.
  *
@@ -101,6 +102,16 @@ function __ct_call(string $func, string $file, int $line): void {
 
 function __ct_return(): void {
     __CodeTracerRuntime::getInstance()->returnFrom();
+}
+
+/**
+ * Record the return of the current frame and pass its value through.
+ * Instrumented code writes `return EXPR;` as `return __ct_return_value(EXPR);`
+ * so the return is recorded after EXPR (and the calls it makes) is evaluated.
+ */
+function __ct_return_value($value) {
+    __CodeTracerRuntime::getInstance()->returnFrom();
+    return $value;
 }
 
 function __ct_var(string $name, $value): void {

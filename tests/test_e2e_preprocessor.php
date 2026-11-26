@@ -69,12 +69,10 @@ if (file_exists($eventsFile)) {
         if ($event['type'] === 'return') $returnEvents++;
         if ($event['type'] === 'step') $stepEvents++;
     }
-    assert_true($callEvents > 0, "should have call events (got $callEvents)");
-    // Note: return events may be 0 if all paths exit via early return statements
-    // (the instrumenter places __ct_return() before the closing brace, which is
-    // unreachable when all code paths use explicit return). This is a known
-    // limitation tracked for a future instrumenter improvement.
-    assert_true($returnEvents >= 0, "return events count is non-negative (got $returnEvents)");
+    // fibonacci(6) makes 25 calls, and every one of them leaves through an
+    // explicit `return`, so each must record exactly one return event.
+    assert_true($callEvents === 25, "should have 25 call events (got $callEvents)");
+    assert_true($returnEvents === 25, "every call should record a return event (got $returnEvents returns for $callEvents calls)");
     assert_true($stepEvents > 0, "should have step events (got $stepEvents)");
     echo "  Events: $callEvents calls, $returnEvents returns, $stepEvents steps\n";
 

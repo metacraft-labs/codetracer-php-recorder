@@ -60,9 +60,11 @@ $spans = json_decode(codetracer_spans_json($containerPath), true);
 ## Running tests
 
 ```bash
-just test                # extension smoke + e2e + request spans
+just test                # extension smoke + e2e + semantics + instrumenter + request spans
 just test-request-spans  # RS-M7 request-span integration tests only
-just test-orphans        # report test files no recipe runs
+just test-orphans        # fail on test files no recipe runs (CI runs it)
+just verify-composer     # composer validate on composer.json (CI runs it strict)
+just test-dev-shell      # the dev shell writes nothing into other repositories (CI, x64)
 ```
 
 ## Architecture
@@ -72,7 +74,7 @@ just test-orphans        # report test files no recipe runs
   readers collapse the pair last-record-wins.
 - `src/web_bootstrap.php` — optional `auto_prepend_file` that annotates the
   current span with framework / route / error message.
-- `src/ct_runtime.php`, `src/preprocessor.php` — the separate pure-PHP
+- `src/instrumenter.php`, `src/ct_runtime.php` — the separate pure-PHP
   source-instrumentation path.
 - `src/recorder.php` — placeholder for future function-level tracing.
 
