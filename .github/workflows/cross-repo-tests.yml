@@ -1,0 +1,94 @@
+# =============================================================================
+# Cross-repo tests: CodeTracer's PHP consumers against THIS recorder revision.
+#
+# CodeTracer consumes this recorder's output directly: its db-backend replays
+# what the extension records (src/db-backend/tests/php_flow_dap_test.rs), and
+# its Request Panel ViewModel reads the span stream out of the same container
+# (src/tests/gui/tests/request-panel/php_request_panel_vm_test.nim). Those run
+# in codetracer's CI against whatever recorder revision codetracer pins, so
+# without this workflow a change here is first checked against them when
+# codetracer next picks it up.
+#
+# THIN CALLER. The work lives in codetracer, beside the consumers it runs:
+#
+#   metacraft-labs/codetracer/.github/workflows/php-recorder-downstream.yml
+#     -> just test-php-recorder-consumers (ci/test/php-recorder-consumers.sh)
+#
+# which builds this revision's extension in this repo's dev shell, records one
+# fresh `php -S` request session with it (`just record-request-panel-fixture`),
+# runs both consumers against recordings made with it, and ends with a
+# `TEST-COUNTS: executed=N passed=N failed=N skipped=N` line. It fails on any
+# failed or skipped test, or none.
+#
+# WHAT IS PINNED, AND BY WHAT
+#   * this repository: `github.sha`, the commit under test (the reusable
+#     workflow's primary checkout);
+#   * codetracer: the revision ci/downstream/repro.lock pins, or the 40-hex
+#     `codetracer_revision` of a manual dispatch -- NEVER a branch tip. The
+#     `resolve` job below reads it; a lock that pins no 40-hex codetracer
+#     fails that job;
+#   * every other sibling: codetracer's own locks at that revision.
+#   To test against a newer codetracer, move the pin (see the header of
+#   ci/downstream/repro.nim). `tests/test_downstream_lane.sh` holds this file
+#   and the lock to all of the above.
+#
+# The `@dev` below is the reusable workflow's revision, not the codetracer
+# that is tested: that one is the pin.
+# =============================================================================
+
+name: cross-repo-tests
+
+on:
+  push:
+    branches: [main, dev, stable]
+  pull_request:
+    branches: [main, dev, stable]
+  workflow_dispatch:
+    inputs:
+      codetracer_revision:
+        description: >
+          A codetracer commit (40 hex digits) to test against instead of the
+          one ci/downstream/repro.lock pins. Leave empty to use the lock.
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+# Cancel superseded PR runs only: a new push to a PR makes its previous run
+# moot, and stale runs otherwise hold scarce self-hosted runners. Every other
+# event (mainline push, merge_group, tag, dispatch, schedule) gets a group
+# unique to its run_id, so it is never cancelled and never cancels anything.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  resolve:
+    name: Resolve the codetracer revision
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 10
+    outputs:
+      rev: ${{ steps.rev.outputs.rev }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Read the codetracer pin
+        id: rev
+        shell: bash
+        env:
+          INPUT_REV: ${{ github.event.inputs.codetracer_revision }}
+        run: bash scripts/codetracer-downstream-revision.sh "${INPUT_REV}" >>"${GITHUB_OUTPUT}"
+
+  php-consumers:
+    name: codetracer PHP consumers
+    needs: resolve
+    uses: metacraft-labs/codetracer/.github/workflows/php-recorder-downstream.yml@dev
+    with:
+      codetracer-revision: ${{ needs.resolve.outputs.rev }}
+    # `inherit`: the CI Token Provider App ID is a repository SECRET here and a
+    # VARIABLE elsewhere in the org, and the reusable workflow accepts either.
+    secrets: inherit

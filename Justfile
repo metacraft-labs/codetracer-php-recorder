@@ -70,23 +70,32 @@ test-request-spans: build
     LD_LIBRARY_PATH="${TRACE_FORMAT_NIM_DIR}:${LD_LIBRARY_PATH:-}" \
     php -d extension=ext/modules/codetracer.so tests/test_request_spans.php
 
+# The downstream lane's wiring: .github/workflows/cross-repo-tests.yml runs on
+# push and pull_request to the mainline, calls codetracer's reusable
+# php-recorder-downstream.yml, and takes codetracer only from
+# ci/downstream/repro.lock or a 40-hex dispatch input, never a branch.
+# Static (bash, grep, sed); the lane itself runs codetracer's
+# `just test-php-recorder-consumers` against this checkout.
+test-downstream-lane:
+    bash tests/test_downstream_lane.sh
+
 # Report test files under tests/ that no recipe runs.
 #
 # The repo has no auto-discovering runner, so an unlisted test file is dead
 # code that still looks like coverage.  This recipe names them and fails, and
 # CI runs it, so a new tests/test_*.php is either wired into a recipe or not
 # committed.  Programs a test records belong under tests/programs/, where the
-# test_*.php pattern does not reach.
+# test_*.php / test_*.sh patterns do not reach.
 test-orphans:
     #!/usr/bin/env bash
     set -euo pipefail
     orphans=()
-    for f in tests/test_*.php; do
+    for f in tests/test_*.php tests/test_*.sh; do
         base="$(basename "$f")"
         if ! grep -q "$base" Justfile; then orphans+=("$base"); fi
     done
     if [ ${#orphans[@]} -eq 0 ]; then
-        echo "[test-orphans] every tests/test_*.php is wired into a recipe"
+        echo "[test-orphans] every tests/test_*.php and tests/test_*.sh is wired into a recipe"
     else
         echo "[test-orphans] NOT run by any recipe:"
         printf '  %s\n' "${orphans[@]}"

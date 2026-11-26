@@ -87,6 +87,11 @@ jobs:
       - name: Check every test file is run
         run: dev-exec just test-orphans
 
+      # The downstream lane's wiring (cross-repo-tests.yml and the codetracer
+      # pin in ci/downstream/repro.lock). Static, so before the build.
+      - name: Check the downstream lane's wiring
+        run: dev-exec just test-downstream-lane
+
       # `composer validate` on composer.json, the metadata Packagist reads
       # from a tagged revision (Repo-Requirements §2.5.3). Strict, so a
       # missing `composer` is an error rather than a skip.
