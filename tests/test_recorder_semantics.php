@@ -127,6 +127,61 @@ ct_assert_eq(
     'bump: the by-reference parameter reads as its integer value');
 
 // ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+echo "\n-- values: their text and type, strings cut after 1024 bytes\n";
+// Booleans, floats, arrays and objects are recorded as text typed by their
+// PHP type (an object by its class); a string longer than 1024 bytes keeps
+// its first 1024 followed by `...`.  The same holds for a return value --
+// one the caller uses: a discarded result is passed no return slot.
+[$proj, $doc] = ct_record_source('values', <<<'PHP'
+<?php
+function values(): string {
+    $f = false;
+    $t = true;
+    $d = 1.5;
+    $s1024 = str_repeat("a", 1024);
+    $s1025 = str_repeat("b", 1025);
+    $a = [1, 2, 3];
+    $o = new ArrayObject();
+    return "x";
+}
+function no(): bool { return false; }
+function eighth(): float { return 0.125; }
+function exact(): string { return str_repeat("e", 1024); }
+function longer(): string { return str_repeat("c", 1025); }
+$r = [values(), no(), eighth(), exact(), longer()];
+PHP);
+$last = array_values(array_filter($proj['Step'] ?? [],
+    fn($s) => $s['function'] === 'values' && $s['line'] === 10));
+ct_assert_eq(1, count($last), 'values: one step at the return statement');
+ct_assert_eq(
+    [
+        ['f', ['Raw', 'false'], 'boolean'],
+        ['t', ['Raw', 'true'], 'boolean'],
+        ['d', ['Raw', '1.5'], 'float'],
+        ['s1024', ['Raw', str_repeat('a', 1024)], 'string'],
+        ['s1025', ['Raw', str_repeat('b', 1024) . '...'], 'string'],
+        ['a', ['Raw', 'Array(3)'], 'array'],
+        ['o', ['Raw', 'ArrayObject {}'], 'ArrayObject'],
+    ],
+    array_map(fn($v) => [$v['name'], ct_value_brief($v['value']), ct_type_name($doc, $v['value'])],
+        $last[0]['vars'] ?? []),
+    'values: each local as text of its type at the return statement');
+ct_assert_eq(
+    [
+        ['values', ['Raw', 'x'], 'string'],
+        ['no', ['Raw', 'false'], 'boolean'],
+        ['eighth', ['Raw', '0.125'], 'float'],
+        ['exact', ['Raw', str_repeat('e', 1024)], 'string'],
+        ['longer', ['Raw', str_repeat('c', 1024) . '...'], 'string'],
+    ],
+    array_map(fn($r) => [$r['function'], ct_value_brief($r['return_value']),
+        ct_type_name($doc, $r['return_value'])], $proj['Return'] ?? []),
+    'values: each return value as text of its type');
+
+// ---------------------------------------------------------------------------
 // Exceptions
 // ---------------------------------------------------------------------------
 
