@@ -655,6 +655,73 @@ static int ct_ext_stmt_handler(zend_execute_data *execute_data)
 }
 
 /*
+ * Code compiled outside a recording request.
+ *
+ * Only code compiled under ZEND_COMPILE_EXTENDED_STMT carries the markers
+ * ct_ext_stmt_handler() takes steps from, and PHP_RINIT sets that flag.  In a
+ * recording process every compilation runs inside a request, so OPcache's
+ * shared-memory cache holds only marked code.  Two OPcache directives serve
+ * code compiled elsewhere: `opcache.preload`, compiled at startup, and
+ * `opcache.file_cache`, compiled by whichever process filled it.  A recording
+ * process with either set refuses to record, naming the setting, rather than
+ * write a trace that may lack the steps of that code.
+ */
+static const struct {
+    const char *name;
+    const char *why;   /* where the code it serves was compiled */
+} ct_outside_code_directives[] = {
+    {"opcache.preload", "OPcache compiles what it preloads at startup"},
+    {"opcache.file_cache",
+     "OPcache serves code compiled by whichever process filled it"},
+};
+
+#define CT_OUTSIDE_CODE_DIRECTIVES \
+    (sizeof(ct_outside_code_directives) / sizeof(ct_outside_code_directives[0]))
+
+/*
+ * Whether php.ini or `-d` sets one of the directives.  For PHP_MINIT, which
+ * runs before OPcache registers them: whether to refuse is decided in
+ * PHP_RINIT, from the directives as OPcache holds them.
+ */
+static int ct_outside_code_configured(void)
+{
+    size_t i;
+    for (i = 0; i < CT_OUTSIDE_CODE_DIRECTIVES; i++) {
+        const char *name = ct_outside_code_directives[i].name;
+        zval *value = cfg_get_entry(name, strlen(name));
+        if (value && Z_TYPE_P(value) == IS_STRING && Z_STRLEN_P(value) > 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Report on stderr every directive that is set, naming it, and return
+ * nonzero when there was one.  A directive OPcache has not registered (it is
+ * not loaded) serves nothing and is not reported.
+ */
+static int ct_refuse_outside_code(void)
+{
+    size_t i;
+    int refused = 0;
+    for (i = 0; i < CT_OUTSIDE_CODE_DIRECTIVES; i++) {
+        const char *name = ct_outside_code_directives[i].name;
+        bool exists = 0;
+        const char *value = zend_ini_string_ex(name, strlen(name), 0, &exists);
+        if (!exists || !value || value[0] == '\0') continue;
+        fprintf(stderr,
+                "codetracer: refusing to record: %s is set (\"%s\"): %s, "
+                "outside a recording request, so its statements could run "
+                "without steps. Unset %s (e.g. -d %s=) to record.\n",
+                name, value, ct_outside_code_directives[i].why, name, name);
+        refused = 1;
+    }
+    if (refused) fflush(stderr);
+    return refused;
+}
+
+/*
  * A Catch record when a `catch` clause takes the pending exception.
  *
  * Each clause of a try is its own ZEND_CATCH; the engine tries them in
@@ -1581,9 +1648,13 @@ PHP_MINIT_FUNCTION(codetracer)
     /* Open here when the program name is known up front and MINIT runs in the
      * process that will serve the requests — the built-in-server path.  See
      * the RS-M7 block at the top of this file for the two cases that must
-     * wait for the first request instead. */
+     * wait for the first request instead.  A configuration that sets
+     * `opcache.preload` or `opcache.file_cache` waits too: PHP_RINIT may
+     * refuse to record (ct_refuse_outside_code), and a writer opened here
+     * would leave a container behind even then, since it writes one when it
+     * is freed. */
     program = getenv("CODETRACER_PROGRAM");
-    if (program && program[0] && !ct_is_fpm()) {
+    if (program && program[0] && !ct_is_fpm() && !ct_outside_code_configured()) {
         ct_worker_open(program);
     }
 
@@ -1632,6 +1703,16 @@ PHP_RINIT_FUNCTION(codetracer)
     if (!ct_tracing_requested() || !ct_state) {
         tracing_enabled = 0;
         return SUCCESS;
+    }
+
+    /* Refused before anything is opened or recorded.  With `opcache.preload`
+     * set, the first PHP_RINIT is the one of the request OPcache starts to
+     * preload in, before it compiles the preload script.  PHP ends the
+     * process with exit status 1 when a module fails its request startup
+     * (zend_activate_modules), so the program does not run unrecorded. */
+    if (ct_refuse_outside_code()) {
+        tracing_enabled = 0;
+        return FAILURE;
     }
 
     /* From here to the matching clear in PHP_RSHUTDOWN, THIS path owns the
