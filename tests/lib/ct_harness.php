@@ -90,24 +90,30 @@ function ct_ld_library_path(): string {
  * extension loaded.  Returns [status, stdout, stderr, traceDir].
  * Bails out on a recorder-side fatal (php exit != 0) — we want
  * recorder failures to surface as test failures, not silent skips.
+ *
+ * `$phpOptions` go on the php command line ahead of the program (`-d` ini
+ * settings), and `$environment` adds to or overrides the recording
+ * environment.
  */
-function ct_record(string $programPath, array $programArgs = []): array {
+function ct_record(string $programPath, array $programArgs = [],
+                   array $phpOptions = [], array $environment = []): array {
     $traceDir = sys_get_temp_dir() . '/ct_php_e2e_' . bin2hex(random_bytes(6));
     if (!mkdir($traceDir, 0755, true) && !is_dir($traceDir)) {
         throw new RuntimeException("could not create $traceDir");
     }
 
-    $env = [
+    $env = array_merge([
         'CODETRACER_ENABLED' => '1',
         'CODETRACER_TRACE_DIR' => $traceDir,
         'LD_LIBRARY_PATH' => ct_ld_library_path(),
         'PATH' => getenv('PATH') ?: '/usr/bin:/bin',
         'HOME' => getenv('HOME') ?: '/tmp',
-    ];
+    ], $environment);
 
     $cmd = [
         'php',
         '-d', 'extension=' . ct_extension_path(),
+        ...$phpOptions,
         $programPath,
         ...$programArgs,
     ];
