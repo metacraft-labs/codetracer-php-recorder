@@ -487,8 +487,10 @@ assert_same($instrumenter->instrumentSource($source),
     shell_exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/src/app.php")),
     "cli file: prints the instrumented source");
 $output = [];
-exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/src") . ' --output '
-    . escapeshellarg("$base/instrumented") . ' 2>&1', $output, $exitCode);
+// Run from $base, so a `--output` taken for a directory name would land there.
+exec('cd ' . escapeshellarg($base) . ' && php ' . escapeshellarg($cli) . ' '
+    . escapeshellarg("$base/src") . ' --output ' . escapeshellarg("$base/instrumented") . ' 2>&1',
+    $output, $exitCode);
 assert_same(0, $exitCode, "cli --output: exit code");
 assert_same($instrumenter->instrumentSource($source), @file_get_contents("$base/instrumented/app.php"),
     "cli --output: instrumented file written into the named directory");
