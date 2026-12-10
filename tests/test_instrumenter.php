@@ -229,8 +229,41 @@ assert_same([
     'call:first@1', 'return@1',
     'call:name@1', 'return@1',
     'call:make_adder@1', 'return@1',
-    'call:{closure:make_adder():9}@1', 'return@1',
+    'call:{closure:make_adder():10}@1', 'return@1',
 ], call_return_shape($ev), "methods/closures: every frame records exactly one return");
+echo "  PASS\n";
+
+echo "\ntest_instrumented_code_keeps_source_line_numbers:\n";
+// Every insertion goes into an existing line and no line break is added or
+// removed, so each line of the instrumented file is the same line of the
+// source: `__LINE__`, the line of a `call` event and the line PHP gives an
+// exception (and, on PHP 8.4+, the line in a closure's name, checked by
+// test_methods_closures_and_interpolation) all stay those of the source.
+// Each function here falls off its closing brace, where the return is
+// recorded; the newline before that brace used to be dropped, moving every
+// later line up by one per function.
+$source = '<?php
+function first() {
+    echo __LINE__, " ";
+}
+function second() {
+    echo __LINE__, " ";
+}
+$third = function () {
+    echo __LINE__, " ";
+};
+first();
+second();
+$third();
+echo (new Exception())->getLine();
+';
+assert_same(substr_count($source, "\n"), substr_count($instrumenter->instrumentSource($source), "\n"),
+    "source lines: as many lines as the source");
+[$rc, $out, $ev] = run_instrumented($instrumenter, $source);
+assert_same(0, $rc, "source lines: exit code ($out)");
+assert_same('3 6 9 14', $out, "source lines: __LINE__ and the exception's line");
+assert_same([2, 5, 8], array_map(fn($e) => $e['line'], array_values(array_filter($ev, fn($e) => $e['type'] === 'call'))),
+    "source lines: the line of each call event");
 echo "  PASS\n";
 
 echo "\ntest_step_insertion_keeps_code_valid:\n";

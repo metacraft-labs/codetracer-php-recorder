@@ -37,6 +37,11 @@ class CodeTracerInstrumenter {
      *  - Falling off the end of the body records the return just before the
      *    closing brace.
      *
+     * Every insertion goes into an existing line and no line break is added or
+     * removed, so the instrumented code keeps the source's line numbers:
+     * `__LINE__`, the lines PHP reports and the line in a closure's name
+     * (PHP 8.4+) match the source.
+     *
      * Not covered: a frame left by an exception records no `return`, and a
      * `return` inside `finally` that overrides one already executed in the
      * `try` records a second one.
@@ -200,7 +205,10 @@ class CodeTracerInstrumenter {
                     }
                 } elseif ($token === '}') {
                     if ($functionStack !== [] && end($functionStack)['depth'] === $braceDepth) {
-                        $output = rtrim($output) . ' __ct_return(); ';
+                        // On the brace's own line: trimming the whitespace
+                        // before it would drop a line break and move every
+                        // later line up by one.
+                        $output .= ' __ct_return(); ';
                         array_pop($functionStack);
                     }
                     $braceDepth--;
