@@ -79,6 +79,15 @@ test-request-spans: build
 test-downstream-lane:
     bash tests/test_downstream_lane.sh
 
+# The repro graph (repro.nim) does the work of `build` and `test`:
+# `repro build` builds ext/modules/codetracer.so through typed actions, and
+# `repro test` runs exactly the test files `test` runs, one action each. The
+# list is read from this file, so the two runners cannot drift apart. Needs a
+# `repro` CLI on PATH, which the dev shell does not provide, so `test` does
+# not run it.
+test-repro-graph:
+    bash tests/test_repro_graph.sh
+
 # Report test files under tests/ that no recipe runs.
 #
 # The repo has no auto-discovering runner, so an unlisted test file is dead

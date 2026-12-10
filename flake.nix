@@ -160,6 +160,12 @@
               zstd
             ];
 
+            # repro.nim's typed builds of the trace writer and ct-print link
+            # this zstd; it reads the two paths when it plans (the names are
+            # the ones codetracer-trace-format-nim's own dev shell exports).
+            CT_ZSTD_INCLUDE_DIR = "${pkgs.zstd.dev}/include";
+            CT_ZSTD_LIB_DIR = "${pkgs.zstd.out}/lib";
+
             # The PHP extension's build.sh expects to find the prebuilt
             # FFI library in a sibling checkout of codetracer-trace-format-nim.
             # Override with TRACE_FORMAT_NIM_DIR when working off a different
@@ -169,6 +175,10 @@
               if [ -z "''${TRACE_FORMAT_NIM_DIR:-}" ] && [ -d "$PWD/../codetracer-trace-format-nim" ]; then
                 export TRACE_FORMAT_NIM_DIR="$PWD/../codetracer-trace-format-nim"
               fi
+              # repro.nim's typed compile of the extension passes these to gcc,
+              # as the phpize'd configure does: this PHP's include directories.
+              CT_PHP_INCLUDES="$(php-config --includes)"
+              export CT_PHP_INCLUDES
             '';
           };
         }

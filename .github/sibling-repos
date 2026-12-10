@@ -2,4 +2,8 @@
 # revisions (see codetracer-specs/Testing/Cross-Repo-CI-Integration.md).
 # The PHP C extension links against the shared trace-writer FFI built from
 # codetracer-trace-format-nim (see ext/build.sh + flake.nix shellHook).
+# repro.nim builds that library and ct-print from it with typed nim edges,
+# which compile from nim-stew and nim-results (its nimble `requires`).
 codetracer-trace-format-nim
+nim-stew
+nim-results
