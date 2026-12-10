@@ -266,6 +266,28 @@ assert_same([2, 5, 8], array_map(fn($e) => $e['line'], array_values(array_filter
     "source lines: the line of each call event");
 echo "  PASS\n";
 
+echo "\ntest_closing_brace_after_a_line_comment:\n";
+// A line comment runs to the end of its line, so the return recorded at a
+// closing brace must stay on the brace's own line.  Joined to a line that
+// ends in a `//` or `#` comment, the inserted call and the brace became part
+// of the comment and the instrumented file did not parse.
+[$rc, $out, $ev] = run_instrumented($instrumenter, '<?php
+function slashed() {
+    echo "a"; // ends in a comment
+}
+function hashed() {
+    echo "b"; # ends in a comment
+}
+slashed();
+hashed();
+echo " ", __LINE__;
+');
+assert_same(0, $rc, "line comment: exit code ($out)");
+assert_same('ab 10', $out, "line comment: output");
+assert_same(['call:slashed@1', 'return@1', 'call:hashed@1', 'return@1'], call_return_shape($ev),
+    "line comment: one call and one return per function");
+echo "  PASS\n";
+
 echo "\ntest_step_insertion_keeps_code_valid:\n";
 // A step call may only be inserted where a statement begins.  None of these
 // line breaks starts a statement: after `static`, inside a multi-line
