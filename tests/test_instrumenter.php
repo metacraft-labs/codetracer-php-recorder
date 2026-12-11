@@ -105,7 +105,7 @@ echo "  PASS\n";
  * Instrument `$source`, run it with the runtime and recording enabled, and
  * return [exit code, stdout+stderr, decoded events].
  */
-function run_instrumented(CodeTracerInstrumenter $instrumenter, string $source): array {
+function run_instrumented(CodeTracerInstrumenter $instrumenter, string $source, string $phpFlags = ''): array {
     $dir = sys_get_temp_dir() . '/ct_inst_run_' . getmypid() . '_' . bin2hex(random_bytes(4));
     mkdir("$dir/traces", 0755, true);
     $runtimePath = realpath(__DIR__ . '/../src/ct_runtime.php');
@@ -115,7 +115,7 @@ function run_instrumented(CodeTracerInstrumenter $instrumenter, string $source):
     $output = [];
     $exitCode = 0;
     exec('CODETRACER_ENABLED=1 CODETRACER_TRACE_DIR=' . escapeshellarg("$dir/traces")
-        . ' php -d auto_prepend_file=' . escapeshellarg($runtimePath)
+        . ' php ' . $phpFlags . ' -d auto_prepend_file=' . escapeshellarg($runtimePath)
         . ' ' . escapeshellarg("$dir/prog.php") . ' 2>&1', $output, $exitCode);
     $events = [];
     $eventsFile = "$dir/traces/trace_events.jsonl";
@@ -229,8 +229,63 @@ assert_same([
     'call:first@1', 'return@1',
     'call:name@1', 'return@1',
     'call:make_adder@1', 'return@1',
-    'call:{closure:make_adder():9}@1', 'return@1',
+    'call:{closure:make_adder():10}@1', 'return@1',
 ], call_return_shape($ev), "methods/closures: every frame records exactly one return");
+echo "  PASS\n";
+
+echo "\ntest_instrumented_code_keeps_source_line_numbers:\n";
+// Every insertion goes into an existing line and no line break is added or
+// removed, so each line of the instrumented file is the same line of the
+// source: `__LINE__`, the line of a `call` event and the line PHP gives an
+// exception (and, on PHP 8.4+, the line in a closure's name, checked by
+// test_methods_closures_and_interpolation) all stay those of the source.
+// Each function here falls off its closing brace, where the return is
+// recorded; the newline before that brace used to be dropped, moving every
+// later line up by one per function.
+$source = '<?php
+function first() {
+    echo __LINE__, " ";
+}
+function second() {
+    echo __LINE__, " ";
+}
+$third = function () {
+    echo __LINE__, " ";
+};
+first();
+second();
+$third();
+echo (new Exception())->getLine();
+';
+assert_same(substr_count($source, "\n"), substr_count($instrumenter->instrumentSource($source), "\n"),
+    "source lines: as many lines as the source");
+[$rc, $out, $ev] = run_instrumented($instrumenter, $source);
+assert_same(0, $rc, "source lines: exit code ($out)");
+assert_same('3 6 9 14', $out, "source lines: __LINE__ and the exception's line");
+assert_same([2, 5, 8], array_map(fn($e) => $e['line'], array_values(array_filter($ev, fn($e) => $e['type'] === 'call'))),
+    "source lines: the line of each call event");
+echo "  PASS\n";
+
+echo "\ntest_closing_brace_after_a_line_comment:\n";
+// A line comment runs to the end of its line, so the return recorded at a
+// closing brace must stay on the brace's own line.  Joined to a line that
+// ends in a `//` or `#` comment, the inserted call and the brace became part
+// of the comment and the instrumented file did not parse.
+[$rc, $out, $ev] = run_instrumented($instrumenter, '<?php
+function slashed() {
+    echo "a"; // ends in a comment
+}
+function hashed() {
+    echo "b"; # ends in a comment
+}
+slashed();
+hashed();
+echo " ", __LINE__;
+');
+assert_same(0, $rc, "line comment: exit code ($out)");
+assert_same('ab 10', $out, "line comment: output");
+assert_same(['call:slashed@1', 'return@1', 'call:hashed@1', 'return@1'], call_return_shape($ev),
+    "line comment: one call and one return per function");
 echo "  PASS\n";
 
 echo "\ntest_step_insertion_keeps_code_valid:\n";
@@ -325,6 +380,182 @@ $stepLines = array_map(fn($e) => $e['line'], array_values(array_filter($ev, fn($
 // `while` (17) record none.
 assert_same([4, 5, 6, 20, 9, 13, 15, 15, 15, 18], $stepLines,
     "match/do-while/use function: steps at statement starts only");
+echo "  PASS\n";
+
+/** The line of every `step` event, in recording order. */
+function step_lines(array $events): array {
+    return array_map(fn($e) => $e['line'],
+        array_values(array_filter($events, fn($e) => $e['type'] === 'step')));
+}
+
+echo "\ntest_steps_at_loops_print_throw_comments_and_line_one:\n";
+// Every statement kind that begins a line records a step: one on the open
+// tag's own line, one after a comment line, a `for` whose header spans lines
+// (the header's later lines are inside parentheses and record none), `foreach`,
+// `while`, `print` and `throw`.  Two statements on one line record one step.
+[$rc, $out, $ev] = run_instrumented($instrumenter, '<?php $first = 1;
+// a line comment
+$n = 0;
+/* a block comment */
+for ($i = 0;
+     $i < 2;
+     $i++) {
+    $n++;
+}
+foreach ([1, 2] as $v) {
+    $n += $v;
+}
+while ($n > 3) {
+    $n--;
+}
+print $n;
+echo "|"; echo "x";
+try {
+    throw new Exception("e");
+} catch (Exception $e) {
+    echo "c";
+}
+');
+assert_same(0, $rc, "statement kinds: exit code ($out)");
+assert_same('3|xc', $out, "statement kinds: output");
+assert_same([1, 3, 5, 8, 8, 10, 11, 11, 13, 14, 14, 16, 17, 18, 19, 21], step_lines($ev),
+    "statement kinds: one step per statement-starting line, in execution order");
+echo "  PASS\n";
+
+/** call_return_shape() with closure names (which differ by PHP version) collapsed. */
+function call_return_shape_anon(array $events): array {
+    return array_map(fn($s) => preg_replace('/^call:\{closure[^@]*\}@/', 'call:{closure}@', $s),
+        call_return_shape($events));
+}
+
+echo "\ntest_return_forms_close_tags_and_interpolation:\n";
+// Every way a function can leave still records exactly one return and keeps
+// the program valid: a bare `return` and a `return EXPR` ended by a close tag instead
+// of `;`, `return` in both branches of a brace-less `if ... else`, a bare
+// `return` with a comment before its `;`, a returned closure whose body holds
+// more than one statement, a `do ... while` ended by a close tag, and `${...}`
+// interpolation (whose closing brace must not end the function body).  The
+// script's own top-level `return` leaves no function, so it records no return.
+[$rc, $out, $ev] = run_instrumented($instrumenter, '<?php
+function bare_at_close_tag($x) {
+    if ($x) {
+        return ?>
+<?php
+    }
+    echo "no";
+}
+function value_at_close_tag() {
+    return 5 ?>
+<?php
+}
+function sign($x) {
+    if ($x > 0) return "+"; else return "-";
+}
+function nothing() {
+    return /* nothing */;
+}
+function make() {
+    return function ($v) {
+        $w = $v * 2;
+        return $w;
+    };
+}
+function count_to($n) {
+    $i = 0;
+    do {
+        $i++;
+    } while ($i < $n) ?>
+<?php
+    return $i;
+}
+function greet($name) {
+    $s = "hi ${name}";
+    return $s;
+}
+bare_at_close_tag(true);
+echo value_at_close_tag(), sign(1), sign(-1), make()(4), count_to(3), greet("x");
+nothing();
+return;
+', '-d ' . escapeshellarg('error_reporting=E_ALL&~E_DEPRECATED'));
+assert_same(0, $rc, "return forms: exit code ($out)");
+assert_same('5+-83hi x', $out, "return forms: output");
+assert_same([
+    'call:bare_at_close_tag@1', 'return@1',
+    'call:value_at_close_tag@1', 'return@1',
+    'call:sign@1', 'return@1',
+    'call:sign@1', 'return@1',
+    'call:make@1', 'return@1',
+    'call:{closure}@1', 'return@1',
+    'call:count_to@1', 'return@1',
+    'call:greet@1', 'return@1',
+    'call:nothing@1', 'return@1',
+], call_return_shape_anon($ev), "return forms: one return per call, none for the script");
+echo "  PASS\n";
+
+/** Remove a directory tree. */
+function rm_tree(string $dir): void {
+    exec('rm -rf ' . escapeshellarg($dir));
+}
+
+echo "\ntest_directory_instrumentation_keeps_the_tree:\n";
+// A directory is instrumented recursively into the same layout: PHP files in
+// subdirectories are instrumented, every other file is copied verbatim, and
+// an empty source tree still yields the output directory.
+$base = sys_get_temp_dir() . '/ct_inst_tree_' . getmypid();
+rm_tree($base);
+mkdir("$base/in/lib/deep", 0755, true);
+file_put_contents("$base/in/main.php", '<?php require __DIR__ . "/lib/deep/util.php"; echo twice(21), file_get_contents(__DIR__ . "/lib/data.txt");');
+file_put_contents("$base/in/lib/deep/util.php", '<?php function twice($x) { return $x * 2; }');
+file_put_contents("$base/in/lib/data.txt", "!<?php not code");
+$count = $instrumenter->instrumentDirectory("$base/in", "$base/out");
+assert_same(2, $count, "tree: PHP files instrumented");
+assert_true(is_file("$base/out/lib/deep/util.php"), "tree: nested PHP file written");
+assert_contains('__ct_call(', (string) @file_get_contents("$base/out/lib/deep/util.php"),
+    "tree: nested PHP file is instrumented");
+assert_same("!<?php not code", @file_get_contents("$base/out/lib/data.txt"),
+    "tree: non-PHP file copied verbatim");
+$runtimePath = realpath(__DIR__ . '/../src/ct_runtime.php');
+$output = [];
+exec('php -d auto_prepend_file=' . escapeshellarg($runtimePath) . ' '
+    . escapeshellarg("$base/out/main.php") . ' 2>&1', $output, $exitCode);
+assert_same(0, $exitCode, "tree: instrumented tree runs");
+assert_same('42!<?php not code', implode("\n", $output), "tree: instrumented tree output");
+mkdir("$base/empty", 0755, true);
+assert_same(0, $instrumenter->instrumentDirectory("$base/empty", "$base/empty_out"),
+    "tree: empty source tree instruments nothing");
+assert_true(is_dir("$base/empty_out"), "tree: output directory created for an empty tree");
+rm_tree($base);
+echo "  PASS\n";
+
+echo "\ntest_cli_file_and_directory_modes:\n";
+// The usage documented at the top of src/instrumenter.php:
+//   php src/instrumenter.php input.php > output.php
+//   php src/instrumenter.php src/ --output instrumented/
+// and a directory without `--output` goes to `<dir>_instrumented`.
+$cli = realpath(__DIR__ . '/../src/instrumenter.php');
+$base = sys_get_temp_dir() . '/ct_inst_cli_' . getmypid();
+rm_tree($base);
+mkdir("$base/src", 0755, true);
+$source = "<?php\nfunction f() {\n    return 1;\n}\necho f();\n";
+file_put_contents("$base/src/app.php", $source);
+assert_same($instrumenter->instrumentSource($source),
+    shell_exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/src/app.php")),
+    "cli file: prints the instrumented source");
+$output = [];
+// Run from $base, so a `--output` taken for a directory name would land there.
+exec('cd ' . escapeshellarg($base) . ' && php ' . escapeshellarg($cli) . ' '
+    . escapeshellarg("$base/src") . ' --output ' . escapeshellarg("$base/instrumented") . ' 2>&1',
+    $output, $exitCode);
+assert_same(0, $exitCode, "cli --output: exit code");
+assert_same($instrumenter->instrumentSource($source), @file_get_contents("$base/instrumented/app.php"),
+    "cli --output: instrumented file written into the named directory");
+assert_true(!file_exists("$base/--output"), "cli --output: the flag is not taken for a directory name");
+$output = [];
+exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/src") . ' 2>&1', $output, $exitCode);
+assert_same(0, $exitCode, "cli default: exit code");
+assert_same($instrumenter->instrumentSource($source), @file_get_contents("$base/src_instrumented/app.php"),
+    "cli default: instrumented file written into <dir>_instrumented");
+rm_tree($base);
 echo "  PASS\n";
 
 echo "\n" . str_repeat("=", 40) . "\n";
