@@ -1,0 +1,2648 @@
+codetracer-php-recorder landing gate, log 1
+batch b-codetracer-php-recorder-1 (lander cloud-land-5), integrator session
+================================================================================
+base:        agents @ 834f69ff0cf8243c3dbca053445e575132de031a (exactly this commit; origin/agents has since moved to bd424cc5)
+inputs, merged in this order, each at exactly its reviewed head:
+  1. claude/php-recorder-opcache-refusal-y36gbh @ 55f580143a5dfa8af4bf18eb53d7535b2359fd45
+     (ctiss-1205-php-recorder-records-code-compiled; git merge-base --is-ancestor 55f58014 origin/claude/php-recorder-opcache-refusal-y36gbh: exit 0)
+merge:       git merge --no-ff --no-edit 55f580143a5dfa8af4bf18eb53d7535b2359fd45 -> 4013648068f8008a63bf9ba82752f4108f1f10eb (clean, no conflict)
+tested tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93 (git rev-parse HEAD^{tree} on the merge commit, before this log was added)
+branch:      claude/land-codetracer-php-recorder-1
+
+ENVIRONMENT
+- VM: Linux 6.18.44-fc-v1607 x86_64, 4 vCPU, 15 GB RAM, Ubuntu 24.04.5 LTS container.
+- Nix 2.34.6; nix-daemon started for this run so the unprivileged user can use the store.
+- Toolchain: the repository's own flake dev shell (devShells.x86_64-linux.default), never the host's php 8.3.
+  Entered with /opt/gate/nixdev <dir> ARGS, which runs:
+    nix develop $(python3 -I /opt/gate/git-overrides.py <dir>/flake.lock) --no-write-lock-file <dir> ARGS
+  i.e. (fleet rule 8: every github: input of flake.lock as git+https at its locked rev; flake.lock is never written):
+      --override-input codetracer-trace-format-nim git+https://github.com/metacraft-labs/codetracer-trace-format-nim?rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1
+      --override-input nixpkgs git+https://github.com/NixOS/nixpkgs?rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1
+      --override-input pre-commit-hooks git+https://github.com/cachix/git-hooks.nix?rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1
+      --override-input pre-commit-hooks/flake-compat git+https://github.com/NixOS/flake-compat?rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1
+      --override-input pre-commit-hooks/gitignore git+https://github.com/hercules-ci/gitignore.nix?rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1
+      --override-input pre-commit-hooks/nixpkgs git+https://github.com/NixOS/nixpkgs?rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1
+  /opt/gate/nixcheck <dir> ARGS is the same with 'nix flake check'. Root's copy of the dev shell is rooted at /root/devshell/profile.
+- Sibling codetracer-trace-format-nim: cloned beside the repository (../codetracer-trace-format-nim, which the flake's
+  shellHook exports as TRACE_FORMAT_NIM_DIR) at 25dd7ef8929cdbc19bc663af11fbfe50adcc0529 = the revision repro.lock pins
+  (and flake.lock locks), as ci.yml's setup-dev-env clones the .github/sibling-repos entries.
+- User (landing convention (a)): every gate step runs as the unprivileged user 'gate' (uid 30033), never as root, in a
+  login shell. The gate worktree is a clone of the merge commit owned by 'gate'. Wrapper /opt/gate/as-gate:
+    | #!/usr/bin/env bash
+    | # as-gate '<command>': run <command> as the unprivileged `gate` user in a login
+    | # shell (bash -lc), from a scrubbed environment that passes through only the
+    | # HTTPS proxy and a world-readable CA bundle (the system bundle, which carries
+    | # the agent-proxy CA; /root/.ccr is not readable by `gate`).
+    | set -euo pipefail
+    | ca=/etc/ssl/certs/ca-certificates.crt
+    | exec runuser -u gate -- env -i \
+    |   HOME=/home/gate USER=gate LOGNAME=gate SHELL=/bin/bash TERM=dumb LANG=C.UTF-8 \
+    |   HTTPS_PROXY="${HTTPS_PROXY:-}" https_proxy="${HTTPS_PROXY:-}" NO_PROXY="${NO_PROXY:-}" no_proxy="${NO_PROXY:-}" \
+    |   SSL_CERT_FILE=$ca NIX_SSL_CERT_FILE=$ca GIT_SSL_CAINFO=$ca CURL_CA_BUNDLE=$ca REQUESTS_CA_BUNDLE=$ca PIP_CERT=$ca UV_NATIVE_TLS=true \
+    |   bash -lc "$1"
+- Pre-commit hooks (F2): run on the merge result STAGED against the base, not on an empty index: a clone checked out
+  (detached) at the base, then 'git read-tree --reset -u <merge>', so HEAD = base and index = worktree = the merged tree,
+  then 'prek run --all-files'. Both hooks act on the files 'git diff --staged --diff-filter=A' lists, i.e. the files the
+  merge adds.
+- Runner: /opt/gate/gate.sh runs the steps one at a time (one build or test at a time), each as
+  (cd <repo> && bash -lc '<step command>') with its complete output, exit status and duration.
+
+################################################################################
+# GATE RUN: merged   repo=/home/gate/codetracer-php-recorder   started 2026-12-12T08:47:13Z
+################################################################################
+$ id; uname -srm
+uid=30033(gate) gid=30033(gate) groups=30033(gate)
+Linux 6.18.44-fc-v1607 x86_64
+$ git rev-parse HEAD; git rev-parse 'HEAD^{tree}'   (at the start of this run)
+4013648068f8008a63bf9ba82752f4108f1f10eb
+b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ git status --porcelain --untracked-files=no | wc -l
+0
+steps in this run: S01 S02 S03 S04 S05 S06 S07 S08 S09 S10 S11 S12
+
+=== STEP S01 [merged]: setup dev env (flake devShells.default, sibling at the repro.lock pin)
+    defined by: .github/workflows/ci.yml job lint-and-test, step 'Setup dev env' (setup-dev-env env-flavor nix; .github/sibling-repos; repro.lock)
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc '/opt/gate/nixdev . -c bash -c 'set -euo pipefail; echo TRACE_FORMAT_NIM_DIR=$TRACE_FORMAT_NIM_DIR; git -C ../codetracer-trace-format-nim rev-parse HEAD; command -v php phpize php-config php-fpm composer nim nimble just prek zstd gcc make autoconf; php -v | head -1; php -m | grep -ixE "ffi|zend opcache"; nim -v | head -1; nimble -v | head -1; just --version; prek --version; composer --version 2>/dev/null | head -1; gcc --version | head -1''
+--- start 2026-12-12T08:47:13Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+TRACE_FORMAT_NIM_DIR=/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim
+25dd7ef8929cdbc19bc663af11fbfe50adcc0529
+/nix/store/1haa7jjx93b7rzm2i4zl8kax1rplql40-php-with-extensions-8.4.21/bin/php
+/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/bin/phpize
+/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/bin/php-config
+/nix/store/1haa7jjx93b7rzm2i4zl8kax1rplql40-php-with-extensions-8.4.21/bin/php-fpm
+/nix/store/77plaikfby5di3hzaijpf02azpi8kz5m-composer-2.9.8/bin/composer
+/nix/store/dwjxgffsrj2zk3myyv917wkzl5i05d79-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/bin/nim
+/nix/store/gxr0y4swpy3d5pirrpij8hrmbwkmvmis-nimble-0.20.1/bin/nimble
+/nix/store/0azm9ys6vznh4ivbf02ch3g9aly7rsvv-just-1.43.1/bin/just
+/nix/store/68sp1y7i1qk4s284kc95wss6rjvhid6c-prek-0.2.17/bin/prek
+/nix/store/qap9s0ndw3bc2x54r44wbvr7m1kz69k5-zstd-1.5.7-bin/bin/zstd
+/nix/store/8v97ngkcpfzgghwnnr7fsz33p2x22gy9-gcc-wrapper-14.3.0/bin/gcc
+/nix/store/fnvsac4yaw2146ig4p54xnnm6b6alkjw-gnumake-4.4.1/bin/make
+/nix/store/jrynl6ighjwbyv79wcy6l1lj0s4i4zvq-autoconf-2.72/bin/autoconf
+PHP 8.4.21 (cli) (built: May  5 2026 16:34:12) (NTS)
+FFI
+Zend OPcache
+Zend OPcache
+Nim Compiler Version 2.2.4 [Linux: amd64]
+nimble v0.20.1 compiled at 1980-01-01 00:00:00
+just 1.43.1
+prek 0.2.17
+Composer version 2.9.8 2026-05-13 09:28:38
+gcc (GCC) 14.3.0
+--- end 2026-12-12T08:47:19Z  STEP S01 [merged] exit=0 duration=6s
+
+=== STEP S02 [merged]: build Nim trace-format sibling artifacts
+    defined by: .github/workflows/ci.yml job lint-and-test, step 'Build Nim trace-format sibling artifacts'
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc '/opt/gate/nixdev . -c bash -c 'set -euo pipefail; cd ../codetracer-trace-format-nim; nimble install -y stew results; nimble buildSharedLib; nimble buildCtPrint; ls -l libcodetracer_trace_writer.so ct-print''
+--- start 2026-12-12T08:47:19Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+    Prompt: No local packages.json found, download it from internet? -> [forced yes]
+Downloading Official package list
+    Success Package list downloaded.
+Downloading https://github.com/status-im/nim-stew using git
+    Warning Error getting official releases from github
+Downloading https://github.com/arnetheduck/nim-results using git
+     Info:  Ignoring results:0.4.0 because out of range >= 0.5.0
+Downloading https://github.com/status-im/nim-unittest2 using git
+     Info:  Ignoring unittest2:0.2.6 because out of range >= 0.3.0
+     Info:  Ignoring unittest2:0.2.5 because out of range >= 0.3.0
+     Info:  Ignoring unittest2:0.2.4 because out of range >= 0.3.0
+Downloading https://github.com/arnetheduck/nim-results using git
+Downloading https://github.com/arnetheduck/nim-results using git
+    Warning Error getting official releases from github
+  Executing task buildSharedLib in /home/gate/codetracer-trace-format-nim/codetracer_trace_format.nimble
+nim c --app:lib --mm:arc --threads:off --noMain -d:release --nimMainPrefix:codetracerTraceWriter --passC:-fPIC --path:/home/gate/codetracer-trace-format-nim/src -o:/home/gate/codetracer-trace-format-nim/libcodetracer_trace_writer.so /home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim
+Hint: used config file '/nix/store/dwjxgffsrj2zk3myyv917wkzl5i05d79-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/nim.cfg' [Conf]
+Hint: used config file '/nix/store/dwjxgffsrj2zk3myyv917wkzl5i05d79-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/config.nims' [Conf]
+Hint: used config file '/home/gate/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/gate/codetracer-trace-format-nim/config.nims' [Conf]
+........................................................................................
+/home/gate/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1157, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+....................
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1012, 6) Hint: 'appendU16LE' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1016, 6) Hint: 'appendU32LE' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1022, 6) Hint: 'appendVarintStr' is declared but not used [XDeclaredButNotUsed]
+................................
+/home/gate/codetracer-trace-format-nim/src/codetracer_ctfs/cow_btree.nim(86, 3) Hint: 'HeaderTotal' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+...
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/cbor.nim(91, 3) Hint: 'CborKey0' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(452, 9) Hint: 'vid' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(453, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(462, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(480, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(481, 9) Hint: 'index' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(482, 9) Hint: 'itemPlace' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(487, 9) Hint: 'id' is declared but not used [XDeclaredButNotUsed]
+...........
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/compact_profile.nim(17, 27) Warning: imported and not used: 'container' [UnusedImport]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim(156, 3) Warning: implicit conversion to 'cstring' from a non-const location: 
+## How this library was compiled, as `key:value` pairs joined by `;` —
+## for a host library built by `build_ffi.nims`,
+## `app:staticlib;threads:off;mm:arc;release:on;processLock:on`.
+## 
+## The C ABI's thread safety is a property of the BUILD, not of the source:
+## the same source compiled `--threads:on` gives every host thread its own
+## heap and crashes on a cross-thread free. A consumer that builds or
+## receives the archive some other way can ask it instead of trusting the
+## command line that produced it. The string is static and never fails.
+ffiBuildConfig; this will become a compile time error in the future [CStringConv]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim(577, 6) Hint: 'toEventLogKind' is declared but not used [XDeclaredButNotUsed]
+CC: pebffvat_fgngr
+CC: pbqrgenpre_genpr_jevgre_ssv_ehagvzr
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@ssystem@sexceptions.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@ssystem@sctypes.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdigitsutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sassertions.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sobjectdollar.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@ssystem@sdollars.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@ssyncio.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@ssystem.nim
+CC: @m..@s..@s.nimble@spkgs2@sresults-0.5.1-a9c011f74bc9ed5c91103917b9f382b12e82a9e7@sresults.nim
+CC: @mcodetracer_trace_types.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sparseutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@smath.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@salgorithm.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sunicode.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sstrutils.nim
+CC: @mcodetracer_ctfs@ssha256.nim
+CC: @mcodetracer_ctfs@slive_page.nim
+CC: @mcodetracer_ctfs@stypes.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@shashes.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@scollections@stables.nim
+CC: @mcodetracer_ctfs@sbase40.nim
+CC: @mcodetracer_ctfs@sos_io.nim
+CC: @mcodetracer_ctfs@sblock_mapping.nim
+CC: @mcodetracer_ctfs@sinterning_set.nim
+CC: @mcodetracer_ctfs@schecked_io.nim
+CC: @mcodetracer_ctfs@scontainer.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@soserrors.nim
+CC: @mcodetracer_ctfs@scontainer_append.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@soptions.nim
+CC: @mcodetracer_trace_writer@svarint.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@stimes.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@ssysrand.nim
+CC: @mcodetracer_trace_writer@suuid_v7.nim
+CC: @mcodetracer_trace_writer@smeta_dat.nim
+CC: @mcodetracer_ctfs@sstreaming.nim
+CC: @mcodetracer_ctfs@sfixed_record_table.nim
+CC: @mcodetracer_ctfs@smember_view.nim
+CC: @mcodetracer_ctfs@svariable_record_table.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@spathnorm.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@soscommon.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sospaths2.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sossymlinks.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sosfiles.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@senvvars.nim
+CC: @mcodetracer_trace_writer@sentry_identity.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@scollections@ssets.nim
+CC: @mcodetracer_ctfs@scow_btree.nim
+CC: @mcodetracer_ctfs@sxxh64.nim
+CC: @mcodetracer_trace_writer@scorrmark_builder.nim
+CC: @mcodetracer_trace_writer@sinterning_table.nim
+CC: @mcodetracer_ctfs@szstd_bindings.nim
+CC: @mcodetracer_ctfs@schunk_cache.nim
+CC: @mcodetracer_trace_writer@srecord_chunk.nim
+CC: @mcodetracer_trace_writer@sstep_encoding.nim
+CC: @mcodetracer_trace_writer@sexec_stream.nim
+CC: @mcodetracer_trace_writer@scbor.nim
+CC: @mcodetracer_trace_writer@svalue_stream.nim
+CC: @mcodetracer_trace_writer@scall_stream.nim
+CC: @mcodetracer_trace_writer@sio_event_stream.nim
+CC: @mcodetracer_trace_writer@sspan_stream.nim
+CC: @mcodetracer_trace_writer@sglobal_line_index.nim
+CC: @mcodetracer_trace_writer@slinehits_builder.nim
+CC: @mcodetracer_ctfs@scompact.nim
+CC: @mcodetracer_trace_writer@sstep_map_builder.nim
+CC: @mcodetracer_trace_writer@smulti_stream_writer.nim
+CC: @mcodetracer_trace_writer@slinehits_reader.nim
+CC: @mcodetracer_trace_writer@sstreaming_value_encoder.nim
+CC: @mcodetracer_trace_writer@snew_trace_reader.nim
+CC: @mcodetracer_trace_writer@scompact_profile.nim
+CC: @mcodetracer_trace_writer_ffi.nim
+Hint:  [Link]
+Hint: mm: arc; opt: speed; options: -d:release
+112766 lines; 14.129s; 273.625MiB peakmem; proj: /home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim; out: /home/gate/codetracer-trace-format-nim/libcodetracer_trace_writer.so [SuccessX]
+    Warning Error getting official releases from github
+  Executing task buildCtPrint in /home/gate/codetracer-trace-format-nim/codetracer_trace_format.nimble
+Hint: used config file '/nix/store/dwjxgffsrj2zk3myyv917wkzl5i05d79-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/nim.cfg' [Conf]
+Hint: used config file '/nix/store/dwjxgffsrj2zk3myyv917wkzl5i05d79-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/config.nims' [Conf]
+Hint: used config file '/home/gate/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/gate/codetracer-trace-format-nim/config.nims' [Conf]
+....................................................................................................................................
+/home/gate/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1157, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+..............
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1012, 6) Hint: 'appendU16LE' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1016, 6) Hint: 'appendU32LE' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1022, 6) Hint: 'appendVarintStr' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+....
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/cbor.nim(91, 3) Hint: 'CborKey0' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(452, 9) Hint: 'vid' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(453, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(462, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(480, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(481, 9) Hint: 'index' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(482, 9) Hint: 'itemPlace' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(487, 9) Hint: 'id' is declared but not used [XDeclaredButNotUsed]
+..............
+/home/gate/codetracer-trace-format-nim/src/codetracer_ctfs/cow_btree.nim(86, 3) Hint: 'HeaderTotal' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/gate/codetracer-trace-format-nim/src/codetracer_ct_print.nim(64, 6) Hint: 'dataToJsonValue' is declared but not used [XDeclaredButNotUsed]
+/home/gate/codetracer-trace-format-nim/src/codetracer_ct_print.nim(26, 43) Warning: imported and not used: 'base64' [UnusedImport]
+CC: pebffvat_fgngr
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@ssystem@sexceptions.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdigitsutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sassertions.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdragonbox.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sformatfloat.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sobjectdollar.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@ssystem@sdollars.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@stypedthreads.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@ssyncio.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@ssystem.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sparseutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@smath.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@salgorithm.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sunicode.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sstrutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@soscommon.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sospaths2.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@soptions.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@stimes.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@senvvars.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@sstd@scmdline.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sos.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sparseopt.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@shashes.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@scollections@stables.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sstreams.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@slexbase.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sparsejson.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sjson.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@sbase64.nim
+CC: @m..@s..@s.nimble@spkgs2@sresults-0.5.1-a9c011f74bc9ed5c91103917b9f382b12e82a9e7@sresults.nim
+CC: @mcodetracer_ctfs@ssha256.nim
+CC: @mcodetracer_ctfs@slive_page.nim
+CC: @mcodetracer_ctfs@stypes.nim
+CC: @mcodetracer_ctfs@sbase40.nim
+CC: @mcodetracer_ctfs@sinterning_set.nim
+CC: @mcodetracer_ctfs@scontainer.nim
+CC: @mcodetracer_ctfs@smember_view.nim
+CC: @mcodetracer_ctfs@svariable_record_table.nim
+CC: @mcodetracer_trace_types.nim
+CC: @mcodetracer_trace_writer@svarint.nim
+CC: @mcodetracer_trace_writer@suuid_v7.nim
+CC: @mcodetracer_trace_writer@smeta_dat.nim
+CC: @mcodetracer_trace_writer@sentry_identity.nim
+CC: @mcodetracer_trace_writer@sinterning_table.nim
+CC: @mcodetracer_ctfs@szstd_bindings.nim
+CC: @mcodetracer_ctfs@schunk_cache.nim
+CC: @mcodetracer_trace_writer@srecord_chunk.nim
+CC: @mcodetracer_trace_writer@sstep_encoding.nim
+CC: @mcodetracer_trace_writer@sexec_stream.nim
+CC: @mcodetracer_trace_writer@scbor.nim
+CC: @mcodetracer_trace_writer@svalue_stream.nim
+CC: @mcodetracer_trace_writer@scall_stream.nim
+CC: @mcodetracer_trace_writer@sio_event_stream.nim
+CC: @mcodetracer_trace_writer@sglobal_line_index.nim
+CC: @mcodetracer_ctfs@scompact.nim
+CC: @mcodetracer_trace_writer@snew_trace_reader.nim
+CC: @mcodetracer_trace_writer@smeta_flags_json.nim
+CC: @mcodetracer_trace_writer@ssource_reload_json.nim
+CC: @m..@s..@s..@s..@snix@sstore@sfs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4@snim@slib@spure@scollections@ssets.nim
+CC: @mcodetracer_ctfs@scow_btree.nim
+CC: @mcodetracer_trace_writer@scorrmark_builder.nim
+CC: @mcodetracer_trace_writer@sspan_stream.nim
+CC: @mcodetracer_trace_writer@smulti_stream_writer.nim
+CC: @mcodetracer_trace_writer@sunsigned_json.nim
+CC: @mcodetracer_trace_writer@sstreamed_json.nim
+CC: @mcodetracer_trace_writer@sfull_document_json.nim
+CC: @mnative_decoder.nim
+CC: @mcodetracer_ct_print.nim
+Hint:  [Link]
+Hint: mm: arc; threads: on; opt: speed; options: -d:release
+115511 lines; 8.966s; 273.961MiB peakmem; proj: /home/gate/codetracer-trace-format-nim/src/codetracer_ct_print.nim; out: /home/gate/codetracer-trace-format-nim/ct-print [SuccessX]
+-rwxr-xr-x 1 gate gate 1367960 Dec 12 08:48 ct-print
+-rwxr-xr-x 1 gate gate 1921032 Dec 12 08:47 libcodetracer_trace_writer.so
+--- end 2026-12-12T08:48:00Z  STEP S02 [merged] exit=0 duration=41s
+
+=== STEP S03 [merged]: lint (just lint)
+    defined by: .github/workflows/ci.yml step 'Lint' (dev-exec just lint); Justfile recipe lint
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc '/opt/gate/nixdev . -c just lint'
+--- start 2026-12-12T08:48:00Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+No syntax errors detected in ./src/web_bootstrap.php
+No syntax errors detected in ./src/recorder.php
+No syntax errors detected in ./src/ct_runtime.php
+No syntax errors detected in ./src/instrumenter.php
+No syntax errors detected in ./tests/programs/flow_test.php
+No syntax errors detected in ./tests/programs/web/laravel/CodeTracerRequestSpan.php
+No syntax errors detected in ./tests/programs/web/laravel/codetracer_prepend.php
+No syntax errors detected in ./tests/programs/web/app.php
+No syntax errors detected in ./tests/programs/web/session_driver.php
+No syntax errors detected in ./tests/programs/classes.php
+No syntax errors detected in ./tests/programs/generators.php
+No syntax errors detected in ./tests/programs/exceptions.php
+No syntax errors detected in ./tests/programs/nested_calls.php
+No syntax errors detected in ./tests/programs/generator_send.php
+No syntax errors detected in ./tests/programs/closures.php
+No syntax errors detected in ./tests/programs/opcache/main.php
+No syntax errors detected in ./tests/programs/opcache/preloaded.php
+No syntax errors detected in ./tests/programs/control_flow.php
+No syntax errors detected in ./tests/test_instrumenter.php
+No syntax errors detected in ./tests/fixtures/index.php
+No syntax errors detected in ./tests/test_e2e_preprocessor.php
+No syntax errors detected in ./tests/test_extension.php
+No syntax errors detected in ./tests/lib/ct_harness.php
+No syntax errors detected in ./tests/test_recorder_semantics.php
+No syntax errors detected in ./tests/test_e2e.php
+No syntax errors detected in ./tests/test_request_spans.php
+--- end 2026-12-12T08:48:03Z  STEP S03 [merged] exit=0 duration=3s
+
+=== STEP S04 [merged]: every test file is run (just test-orphans)
+    defined by: .github/workflows/ci.yml step 'Check every test file is run'; Justfile recipe test-orphans
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc '/opt/gate/nixdev . -c just test-orphans'
+--- start 2026-12-12T08:48:03Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+[test-orphans] every tests/test_*.php and tests/test_*.sh is wired into a recipe
+--- end 2026-12-12T08:48:06Z  STEP S04 [merged] exit=0 duration=3s
+
+=== STEP S05 [merged]: downstream lane wiring (just test-downstream-lane)
+    defined by: .github/workflows/ci.yml step 'Check the downstream lane's wiring'; Justfile recipe test-downstream-lane
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc '/opt/gate/nixdev . -c just test-downstream-lane'
+--- start 2026-12-12T08:48:06Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+bash tests/test_downstream_lane.sh
+== the downstream workflow exists
+  ok   /home/gate/codetracer-php-recorder/.github/workflows/cross-repo-tests.yml exists
+== it runs on push and pull_request to the mainline, as ci.yml does
+  ok   on.push includes dev
+  ok   on.push branches match ci.yml's
+  ok   on.pull_request includes dev
+  ok   on.pull_request branches match ci.yml's
+  ok   workflow_dispatch takes an optional codetracer_revision input
+  ok   the concurrency block is ci.yml's
+== it calls codetracer's reusable lane with the resolved revision
+  ok   a job calls metacraft-labs/codetracer/.github/workflows/php-recorder-downstream.yml@...
+  ok   codetracer-revision is the resolve job's output, and nothing else
+  ok   secrets are inherited
+  ok   the resolve job takes the revision from scripts/codetracer-downstream-revision.sh, fed only the dispatch input
+  ok   the workflow names no codetracer branch
+== ci/downstream pins codetracer
+  ok   ci/downstream/repro.nim uses "codetracer"
+  ok   ci/downstream/repro.lock pins codetracer at a 40-hex revision (339862f369692ea7297bbbff59aba6c6e335c70b)
+== the resolver accepts only the lock or a 40-hex dispatch input
+  ok   a 40-hex dispatch input wins over the lock
+  ok   dispatch input 'dev' is refused
+  ok   dispatch input 'main' is refused
+  ok   dispatch input 'agents' is refused
+  ok   dispatch input 'v1.0.0' is refused
+  ok   dispatch input '0123456' is refused
+  ok   dispatch input '0123456789ABCDEF0123456789ABCDEF01234567' is refused
+  ok   dispatch input '0123456789abcdef0123456789abcdef01234567 ' is refused
+  ok   POSITIVE CONTROL: a fixture lock pinning codetracer resolves
+  ok   a lock pinning codetracer at a branch is refused
+  ok   a lock that pins no codetracer is refused (no branch fallback)
+  ok   a missing lock is refused
+
+test_downstream_lane: 26 assertions passed
+--- end 2026-12-12T08:48:10Z  STEP S05 [merged] exit=0 duration=4s
+
+=== STEP S06 [merged]: composer package metadata (CT_VERIFY_STRICT=1 just verify-composer)
+    defined by: .github/workflows/ci.yml step 'Verify composer package metadata' (env CT_VERIFY_STRICT=1); Justfile recipe verify-composer
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc '/opt/gate/nixdev . -c env CT_VERIFY_STRICT=1 just verify-composer'
+--- start 2026-12-12T08:48:10Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+just verify-package composer
+composer.json is valid, but with a few warnings
+See https://getcomposer.org/doc/04-schema.md for details on the schema
+# General warnings
+- The version field is present, it is recommended to leave it out if the package is published on Packagist.
+[verify] composer.json: valid JSON
+--- end 2026-12-12T08:48:13Z  STEP S06 [merged] exit=0 duration=3s
+
+=== STEP S07 [merged]: test (just test: build + extension, e2e, recorder-semantics, instrumenter, e2e-preprocessor, request-spans)
+    defined by: .github/workflows/ci.yml step 'Test'; Justfile recipe test
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc '/opt/gate/nixdev . -c just test'
+--- start 2026-12-12T08:48:13Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+cd ext && bash build.sh
+Configuring for:
+PHP Version:             8.4
+PHP Api Version:         20240924
+Zend Module Api No:      20240924
+Zend Extension Api No:   420240924
+checking for grep that handles long lines and -e... /nix/store/k3wiv3qqa4y0im5v1iq2jy4h9cm32dfc-gnugrep-3.12/bin/grep
+checking for egrep... /nix/store/k3wiv3qqa4y0im5v1iq2jy4h9cm32dfc-gnugrep-3.12/bin/grep -E
+checking for a sed that does not truncate output... /nix/store/4zi0y6cmpjnbhmgrx7vfgqkyv5z1z4z0-gnused-4.9/bin/sed
+checking build system type... x86_64-pc-linux-gnu
+checking host system type... x86_64-pc-linux-gnu
+checking target system type... x86_64-pc-linux-gnu
+shtool:echo:Warning: unable to determine terminal sequence for bold mode
+shtool:echo:Warning: unable to determine terminal sequence for bold mode
+checking for gawk... gawk
+checking pkg-config is at least version 0.9.0... yes
+checking whether the C compiler works... yes
+checking for C compiler default output file name... a.out
+checking for suffix of executables... 
+checking whether we are cross compiling... no
+checking for suffix of object files... o
+checking whether the compiler supports GNU C... yes
+checking whether gcc accepts -g... yes
+checking for gcc option to enable C11 features... none needed
+checking how to run the C preprocessor... gcc -E
+checking for egrep -e... (cached) /nix/store/k3wiv3qqa4y0im5v1iq2jy4h9cm32dfc-gnugrep-3.12/bin/grep -E
+checking for icc... no
+checking for suncc... no
+checking for system library directory... lib
+checking if compiler supports -Wl,-rpath,... yes
+checking for PHP prefix... /nix/store/1g63cbiva59dwz0mj8bhqfdrwqscih60-php-8.4.21
+checking for PHP includes... -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/main -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/TSRM -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/Zend -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext/date/lib
+checking for PHP extension directory... /nix/store/1g63cbiva59dwz0mj8bhqfdrwqscih60-php-8.4.21/lib/php/extensions
+checking for PHP installed headers prefix... /nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php
+checking if debugging is enabled... no
+checking if PHP is built with thread safety (ZTS)... no
+
+Configuring extension
+checking whether to enable CodeTracer support... yes, shared
+
+Configuring libtool
+checking for a sed that does not truncate output... /nix/store/4zi0y6cmpjnbhmgrx7vfgqkyv5z1z4z0-gnused-4.9/bin/sed
+checking for ld used by gcc... ld
+checking if the linker (ld) is GNU ld... yes
+checking for ld option to reload object files... -r
+checking for BSD-compatible nm... nm
+checking whether ln -s works... yes
+checking how to recognize dependent libraries... pass_all
+checking for stdio.h... yes
+checking for stdlib.h... yes
+checking for string.h... yes
+checking for inttypes.h... yes
+checking for stdint.h... yes
+checking for strings.h... yes
+checking for sys/stat.h... yes
+checking for sys/types.h... yes
+checking for unistd.h... yes
+checking for dlfcn.h... yes
+checking the maximum length of command line arguments... 1572864
+checking command to parse nm output from gcc object... ok
+checking for objdir... .libs
+checking for ar... ar
+checking for ranlib... ranlib
+checking for strip... strip
+checking if gcc supports -fno-rtti -fno-exceptions... no
+checking for gcc option to produce PIC... -fPIC
+checking if gcc PIC flag -fPIC works... yes
+checking if gcc static flag -static works... no
+checking if gcc supports -c -o file.o... yes
+checking whether the gcc linker (ld -m elf_x86_64) supports shared libraries... yes
+checking whether -lc should be explicitly linked in... no
+checking dynamic linker characteristics... GNU/Linux ld.so
+checking how to hardcode library paths into programs... immediate
+checking whether stripping libraries is possible... yes
+checking if libtool supports shared libraries... yes
+checking whether to build shared libraries... yes
+checking whether to build static libraries... no
+
+creating libtool
+appending configuration tag "CXX" to libtool
+checking whether the g++ linker (ld -m elf_x86_64) supports shared libraries... yes
+checking for g++ option to produce PIC... 
+checking if g++ static flag  works... yes
+checking if g++ supports -c -o file.o... yes
+checking whether the g++ linker (ld -m elf_x86_64) supports shared libraries... yes
+checking dynamic linker characteristics... GNU/Linux ld.so
+(cached) (cached) checking how to hardcode library paths into programs... unsupported
+
+Generating files
+configure: creating build directories
+configure: creating Makefile
+configure: patching config.h.in
+configure: creating ./config.status
+config.status: creating config.h
+find . -name \*.gcno -o -name \*.gcda | xargs rm -f
+find . -name \*.lo -o -name \*.o -o -name \*.dep | xargs rm -f
+find . -name \*.la -o -name \*.a | xargs rm -f
+find . -name \*.so | xargs rm -f
+find . -name .libs -a -type d|xargs rm -rf
+rm -f libphp.la      modules/* libs/*
+rm -f ext/opcache/jit/ir/gen_ir_fold_hash
+rm -f ext/opcache/jit/ir/minilua
+rm -f ext/opcache/jit/ir/ir_fold_hash.h
+rm -f ext/opcache/jit/ir/ir_emit_x86.h
+rm -f ext/opcache/jit/ir/ir_emit_aarch64.h
+/nix/store/3hgg7pr65imdrifqqh3flg3arvkc2r22-bash-5.3p3/bin/bash /home/gate/codetracer-php-recorder/ext/libtool --tag=CC --mode=compile gcc -I. -I/home/gate/codetracer-php-recorder/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/main -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/TSRM -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/Zend -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext/date/lib  -DHAVE_CONFIG_H  -I/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim/include -D_GNU_SOURCE    -DZEND_COMPILE_DL_EXT=1 -c /home/gate/codetracer-php-recorder/ext/codetracer_php.c -o codetracer_php.lo  -MMD -MF codetracer_php.dep -MT codetracer_php.lo
+mkdir .libs
+ gcc -I. -I/home/gate/codetracer-php-recorder/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/main -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/TSRM -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/Zend -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext/date/lib -DHAVE_CONFIG_H -I/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim/include -D_GNU_SOURCE -DZEND_COMPILE_DL_EXT=1 -c /home/gate/codetracer-php-recorder/ext/codetracer_php.c -MMD -MF codetracer_php.dep -MT codetracer_php.lo  -fPIC -DPIC -o .libs/codetracer_php.o
+/nix/store/3hgg7pr65imdrifqqh3flg3arvkc2r22-bash-5.3p3/bin/bash /home/gate/codetracer-php-recorder/ext/libtool --tag=CC --mode=link gcc -shared -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/main -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/TSRM -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/Zend -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext/date/lib  -DHAVE_CONFIG_H  -I/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim/include -D_GNU_SOURCE  -L/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim -lcodetracer_trace_writer -lzstd -lm -ldl -lpthread  -o codetracer.la -export-dynamic -avoid-version -prefer-pic -module -rpath /home/gate/codetracer-php-recorder/ext/modules  codetracer_php.lo 
+gcc -shared  .libs/codetracer_php.o  -L/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim -lcodetracer_trace_writer -lzstd -lm -ldl -lpthread  -Wl,-soname -Wl,codetracer.so -o .libs/codetracer.so
+creating codetracer.la
+(cd .libs && rm -f codetracer.la && ln -s ../codetracer.la codetracer.la)
+/nix/store/3hgg7pr65imdrifqqh3flg3arvkc2r22-bash-5.3p3/bin/bash /home/gate/codetracer-php-recorder/ext/libtool --tag=CC --mode=install cp ./codetracer.la /home/gate/codetracer-php-recorder/ext/modules
+cp ./.libs/codetracer.so /home/gate/codetracer-php-recorder/ext/modules/codetracer.so
+cp ./.libs/codetracer.lai /home/gate/codetracer-php-recorder/ext/modules/codetracer.la
+PATH="$PATH:/sbin" ldconfig -n /home/gate/codetracer-php-recorder/ext/modules
+----------------------------------------------------------------------
+Libraries have been installed in:
+   /home/gate/codetracer-php-recorder/ext/modules
+
+If you ever happen to want to link against installed libraries
+in a given directory, LIBDIR, you must either use libtool, and
+specify the full pathname of the library, or use the `-LLIBDIR'
+flag during linking and do at least one of the following:
+   - add LIBDIR to the `LD_LIBRARY_PATH' environment variable
+     during execution
+   - add LIBDIR to the `LD_RUN_PATH' environment variable
+     during linking
+   - use the `-Wl,--rpath -Wl,LIBDIR' linker flag
+   - have your system administrator add LIBDIR to `/etc/ld.so.conf'
+
+See any operating system documentation about shared libraries for
+more information, such as the ld(1) and ld.so(8) manual pages.
+----------------------------------------------------------------------
+
+Build complete.
+Don't forget to run 'make test'.
+
+
+Extension built: modules/codetracer.so
+Linked against: /home/gate/codetracer-php-recorder/../codetracer-trace-format-nim/libcodetracer_trace_writer.so (Nim CTFS V4 multi-stream writer)
+Test with: php -d extension=/home/gate/codetracer-php-recorder/ext/modules/codetracer.so -r 'phpinfo();' | grep codetracer
+CODETRACER_ENABLED=1 CODETRACER_OUTPUT_DIR=/tmp/codetracer_test_traces LD_LIBRARY_PATH="${TRACE_FORMAT_NIM_DIR}:${LD_LIBRARY_PATH:-}" php -d extension=ext/modules/codetracer.so tests/test_extension.php
+test_extension_loads:
+  PASS
+
+test_minimal_trace_produced:
+  PASS: traces found in /tmp/codetracer_test_traces/worker_6995
+  (the .ct CTFS container is written at request shutdown)
+
+test_function_names_in_trace:
+  PASS: functions executed correctly
+
+========================================
+Tests: 6, Passed: 6, Failed: 0
+ALL TESTS PASSED
+LD_LIBRARY_PATH="${TRACE_FORMAT_NIM_DIR}:${LD_LIBRARY_PATH:-}" php tests/test_e2e.php
+==> Preflight checks
+  PASS: extension binary exists
+  PASS: ct-print CTFS decoder exists
+==> EventLogKind tables
+  PASS: kinds: canonical header declares 24 EventLogKind values
+  PASS: kinds: decoder table matches the canonical EventLogKind enum
+  PASS: kinds: vendored FFI_EVENT_* enum matches the canonical header
+  PASS: kinds: vendored ELK_* aliases match the canonical header
+  PASS: kinds: decoder refuses an unknown io_kind, naming it
+
+==> flow_test.php (canonical §4 fixture)
+  PASS: flow_test php exit status
+  PASS: flow_test stdout has expected result line
+  PASS: flow_test: 1 path registered
+  PASS: flow_test: 2 functions registered (<toplevel>, compute)
+  PASS: flow_test: 2 calls (<toplevel>, compute)
+  PASS: flow_test: 1 return (compute) -- <toplevel> has no Return
+  PASS: flow_test: 1 io event (the echo)
+  PASS: flow_test: no Raise records
+  PASS: flow_test: one step per executed statement, in execution order
+  PASS: flow_test: exact variables at each step
+  PASS: flow_test: canonical variable a = 10
+  PASS: flow_test: canonical variable b = 32
+  PASS: flow_test: canonical variable sum_val = 42
+  PASS: flow_test: canonical variable doubled = 84
+  PASS: flow_test: canonical variable final_result = 94
+  PASS: flow_test: function table
+  PASS: flow_test: path table has flow_test.php
+  PASS: flow_test: compute returns 94 (decoded as Int)
+  PASS: flow_test: io_event kind = ELK_WRITE (0)
+  PASS: flow_test: io_event metadata = stdout
+  PASS: flow_test: io_event content
+  PASS: flow_test: the echo output belongs to the echo statement's step
+
+==> nested_calls.php (>=3-deep + recursion)
+  PASS: nested_calls php exit status
+  PASS: nested_calls stdout
+  PASS: nested_calls: function table is in writer-assignment order
+  PASS: nested_calls: 10 call events
+  PASS: nested_calls: returns in LIFO+invocation order
+
+==> control_flow.php (every PHP control construct)
+  PASS: control_flow php exit status
+  PASS: control_flow: function table (writer-assignment order)
+  PASS: control_flow: 13 call events (3 classify + 2 switch + 2 match + 4 loops + 1 run + 1 toplevel)
+  PASS: control_flow: 12 returns (one per non-toplevel call)
+  PASS: control_flow: classify(-5) returns "negative"
+  PASS: control_flow: classify(0) returns "zero"
+  PASS: control_flow: classify(7) returns "positive"
+  PASS: control_flow: while_sum(5) = 10
+  PASS: control_flow: do_while_sum(4) = 6
+  PASS: control_flow: for_sum(6) = 15
+  PASS: control_flow: break_continue(10) = 8
+  PASS: control_flow: switch_select(1) = "one"
+  PASS: control_flow: switch_select(99) = "other"
+  PASS: control_flow: match_select(2) = "two"
+  PASS: control_flow: match_select(99) = "other"
+  PASS: control_flow: run_control_flow returns Raw("Array(11)") (RECORDER BUG: arrays not deep-encoded)
+  PASS: control_flow: 11 io_events
+
+==> classes.php (class / inheritance / $this)
+  PASS: classes php exit status
+  PASS: classes: function table (RECORDER BUG: no class qualifier on method names)
+  PASS: classes: 8 returns
+  PASS: classes: Greeter::__construct return is None
+  PASS: classes: LoudGreeter::__construct return is None
+  PASS: classes: Greeter::greet("World") = "Hello, World!"
+  PASS: classes: parent::greet("World") inside LoudGreeter = "Hi, World!"
+  PASS: classes: self::shout($base) = "HI, WORLD!"
+  PASS: classes: LoudGreeter::greet("World") = "HI, WORLD!"
+  PASS: classes: Greeter::shout("done") = "DONE"
+  PASS: classes: run() returns Raw("Array(3)") (RECORDER BUG: arrays not deep-encoded)
+
+==> exceptions.php (try/catch/finally + re-throw)
+  PASS: exceptions php exit status
+  PASS: exceptions: function table
+  PASS: exceptions: 8 returns
+  PASS: exceptions: raise_app Return is None (thrown)
+  PASS: exceptions: classify_error returns "app:app-failure"
+  PASS: exceptions: raise_net Return is None (thrown)
+  PASS: exceptions: classify_error returns "net:net-failure"
+  PASS: exceptions: raise_fmt Return is None (thrown)
+  PASS: exceptions: classify_error returns "fmt:fmt-failure"
+  PASS: exceptions: raise_app inside with_finally Return is None (thrown)
+  PASS: exceptions: with_finally returns "finally1->caught:app-failure"
+  PASS: exceptions: exactly the throwing frames exit by their exception
+  PASS: exceptions: one Raise per throw, at the throw, with type and message
+  PASS: exceptions: one Catch per handled exception, in the catching frame
+  PASS: exceptions: raise, exit by exception, then catch -- in that order
+  PASS: exceptions: one Error event per thrown exception, at the throw
+  PASS: exceptions: the four echo lines are Write events
+  PASS: exceptions: --terminate exits non-zero
+  PASS: exceptions: --terminate output contains the unhandled exception message
+  PASS: exceptions: --terminate still produced a .ct CTFS bundle (recorder runs to RSHUTDOWN)
+  PASS: exceptions: handled and terminating decoded messages
+  PASS: exceptions --terminate: the uncaught throw is a Raise at the throw
+  PASS: exceptions --terminate: the uncaught exception adds no Catch
+  PASS: exceptions --terminate: 6 Error events
+  PASS: exceptions --terminate: the uncaught exception is an Error event at its throw
+  PASS: exceptions --terminate: will_terminate exits by the uncaught exception
+
+==> closures.php (Closure::bind, arrows, captures)
+  PASS: closures php exit status
+  PASS: closures: function table includes anonymous closures + arrow + Box::__construct
+  PASS: closures: Int returns capture by-value vs by-reference semantics (by-value bumps stay 1, by-ref bumps grow to 2)
+
+==> generators.php (yield + foreach + getReturn)
+  PASS: generators php exit status
+  PASS: generators: function table
+  PASS: generators: 14 call events (1 toplevel + 1 consume_range + 6 int_range + 1 consume_keyed + 5 keyed)
+  PASS: generators: 2 io_events
+  PASS: generators: range echo content
+  PASS: generators: keyed echo content
+  PASS: generators: int_range returns the Generator, then each yielded value, then its return value
+  PASS: generators: keyed returns the Generator, then each yielded value, then null
+  PASS: generators: int_range entry steps (line, locals) across creation and resumptions
+  PASS: generators: keyed entry steps resume at the yield that suspended it
+  PASS: generators: 4 yield statements, each stepped once and resumed once
+
+==> generator_send.php (Generator::send)
+  PASS: generator_send php exit status
+  PASS: generator_send: function table
+  PASS: generator_send: 7 call events
+  PASS: generator_send: accumulator yields 0, 5, 12, then returns 12
+  PASS: generator_send: drive_accumulator returns 12
+  PASS: generator_send: each send() resumption records the value it delivered
+  PASS: generator_send: 1 io event
+  PASS: generator_send: echo content
+  PASS: disabled recording: normal PHP exit
+  PASS: disabled recording: arithmetic output unchanged
+  PASS: disabled recording: no runtime diagnostics
+  PASS: disabled recording: no container produced
+  PASS: prior handler probe: pinned PHP include discovery
+  PASS: prior handler probe: real extension compilation
+  PASS: prior handler generators independent control: real PHP exit
+  PASS: prior handler generators independent control: no runtime diagnostics
+  PASS: prior handler generators independent control: exact callback counts and shutdown restoration
+  PASS: prior handler generators with recorder: real PHP exit
+  PASS: prior handler generators with recorder: no runtime diagnostics
+  PASS: prior handler generators with recorder: exact callback counts and shutdown restoration
+  PASS: prior handler exceptions independent control: real PHP exit
+  PASS: prior handler exceptions independent control: no runtime diagnostics
+  PASS: prior handler exceptions independent control: exact callback counts and shutdown restoration
+  PASS: prior handler exceptions with recorder: real PHP exit
+  PASS: prior handler exceptions with recorder: no runtime diagnostics
+  PASS: prior handler exceptions with recorder: exact callback counts and shutdown restoration
+
+==> opcache/main.php (opcache.preload / opcache.file_cache refusal)
+  PASS: opcache control: php exit status
+  PASS: opcache control: the program requires its library and runs
+  PASS: opcache control: one step per executed statement, the function's included
+  PASS: opcache.preload control: recording off, the function is preloaded
+  PASS: opcache.preload: recording refused, exit status 1
+  PASS: opcache.preload: the refusal names the setting
+  PASS: opcache.preload: the program does not run
+  PASS: opcache.preload: nothing is written
+  PASS: opcache.preload, program named up front: recording refused, exit status 1
+  PASS: opcache.preload, program named up front: the refusal names the setting
+  PASS: opcache.preload, program named up front: the program does not run
+  PASS: opcache.preload, program named up front: nothing is written
+  PASS: opcache.file_cache control: a run without the recorder
+  PASS: opcache.file_cache control: the run compiles both files into the cache
+  PASS: opcache.file_cache: recording refused, exit status 1
+  PASS: opcache.file_cache: the refusal names the setting
+  PASS: opcache.file_cache: the program does not run
+  PASS: opcache.file_cache: nothing is written
+  PASS: EventLogKind unassigned discriminant rejected
+  PASS: EventLogKind missing discriminant rejected
+  PASS: EventLogKind retired discriminant rejected
+
+================================================================
+Tests: 149, Passed: 149, Failed: 0, Skipped: 0
+ALL E2E TESTS PASSED
+LD_LIBRARY_PATH="${TRACE_FORMAT_NIM_DIR}:${LD_LIBRARY_PATH:-}" php tests/test_recorder_semantics.php
+==> recorder semantics
+
+-- two statements on one line are two steps
+  PASS: f: entry step, then one step per statement -- line 3 twice
+
+-- a loop body is stepped once per iteration
+  PASS: sum3: exactly 3 steps at the loop body, with the loop variable advancing
+
+-- call arguments appear once, on the callee's entry step
+  PASS: twice: n is on the entry step and the return statement, once each
+  PASS: <toplevel>: the caller's step carries only its own variables
+
+-- a reference is recorded as the value it refers to
+  PASS: run: the by-reference local reads as its integer value, before and after
+  PASS: bump: the by-reference parameter reads as its integer value
+
+-- an exception thrown by the engine is recorded like a user throw
+  PASS: internal_throw: intdiv() raising is a Raise in the calling frame
+  PASS: internal_throw: the catch in safe() is a Catch
+  PASS: internal_throw: one Error event with the message
+  PASS: internal_throw: divide() exits by the exception, safe() returns
+
+-- an exception escaping several frames exits each of them
+  PASS: propagate: inner and middle exit by the exception, outer catches and returns
+  PASS: propagate: one throw, one Raise
+  PASS: propagate: one Catch, in outer
+
+-- exit() is not an exception
+  PASS: exit_in_function: the program exits with 3
+  PASS: exit_in_function: no Raise
+  PASS: exit_in_function: the only event is the Write; exit() is not an Error
+  PASS: exit_in_function: leave() does not exit by an exception
+
+-- an exception escaping a generator exits that stretch
+  PASS: generator_throw: creation, the yield, then the stretch that throws
+  PASS: generator_throw: the Raise is inside the generator, at the throw
+
+-- a stretch that suspends at `yield from` yields nothing itself
+  PASS: yield_from: the delegate's stretches yield 1, 2 and return 3
+  PASS: yield_from: outer's delegating stretches return no value; `yield $v` returns 3
+
+-- a yield whose value is unused delivers nothing
+  PASS: yield_unused: no <sent> value when the yield expression is a statement
+
+================================================================
+Tests: 22, Passed: 22, Failed: 0, Skipped: 0
+ALL RECORDER-SEMANTICS TESTS PASSED
+php tests/test_instrumenter.php
+test_instrumenter_produces_valid_php:
+  PASS
+
+test_instrumented_contains_tracing_calls:
+  PASS
+
+test_instrumented_executes_correctly:
+  PASS
+
+test_directory_instrumentation:
+  PASS
+
+test_explicit_return_records_return_event:
+  PASS
+
+test_return_event_follows_the_calls_in_its_expression:
+  PASS
+
+test_bare_return_and_fall_through:
+  PASS
+
+test_methods_closures_and_interpolation:
+  PASS
+
+test_step_insertion_keeps_code_valid:
+  PASS
+
+test_no_insertion_inside_match_do_while_or_use_function:
+  PASS
+
+========================================
+Tests: 32, Passed: 32, Failed: 0
+ALL TESTS PASSED
+php tests/test_e2e_preprocessor.php
+test_e2e_preprocessor:
+  Events: 25 calls, 25 returns, 39 steps
+  PASS
+
+========================================
+Tests: 7, Passed: 7, Failed: 0
+ALL TESTS PASSED
+just test-request-spans
+cd ext && bash build.sh
+Configuring for:
+PHP Version:             8.4
+PHP Api Version:         20240924
+Zend Module Api No:      20240924
+Zend Extension Api No:   420240924
+checking for grep that handles long lines and -e... /nix/store/k3wiv3qqa4y0im5v1iq2jy4h9cm32dfc-gnugrep-3.12/bin/grep
+checking for egrep... /nix/store/k3wiv3qqa4y0im5v1iq2jy4h9cm32dfc-gnugrep-3.12/bin/grep -E
+checking for a sed that does not truncate output... /nix/store/4zi0y6cmpjnbhmgrx7vfgqkyv5z1z4z0-gnused-4.9/bin/sed
+checking build system type... x86_64-pc-linux-gnu
+checking host system type... x86_64-pc-linux-gnu
+checking target system type... x86_64-pc-linux-gnu
+shtool:echo:Warning: unable to determine terminal sequence for bold mode
+shtool:echo:Warning: unable to determine terminal sequence for bold mode
+checking for gawk... gawk
+checking pkg-config is at least version 0.9.0... yes
+checking whether the C compiler works... yes
+checking for C compiler default output file name... a.out
+checking for suffix of executables... 
+checking whether we are cross compiling... no
+checking for suffix of object files... o
+checking whether the compiler supports GNU C... yes
+checking whether gcc accepts -g... yes
+checking for gcc option to enable C11 features... none needed
+checking how to run the C preprocessor... gcc -E
+checking for egrep -e... (cached) /nix/store/k3wiv3qqa4y0im5v1iq2jy4h9cm32dfc-gnugrep-3.12/bin/grep -E
+checking for icc... no
+checking for suncc... no
+checking for system library directory... lib
+checking if compiler supports -Wl,-rpath,... yes
+checking for PHP prefix... /nix/store/1g63cbiva59dwz0mj8bhqfdrwqscih60-php-8.4.21
+checking for PHP includes... -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/main -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/TSRM -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/Zend -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext/date/lib
+checking for PHP extension directory... /nix/store/1g63cbiva59dwz0mj8bhqfdrwqscih60-php-8.4.21/lib/php/extensions
+checking for PHP installed headers prefix... /nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php
+checking if debugging is enabled... no
+checking if PHP is built with thread safety (ZTS)... no
+
+Configuring extension
+checking whether to enable CodeTracer support... yes, shared
+
+Configuring libtool
+checking for a sed that does not truncate output... /nix/store/4zi0y6cmpjnbhmgrx7vfgqkyv5z1z4z0-gnused-4.9/bin/sed
+checking for ld used by gcc... ld
+checking if the linker (ld) is GNU ld... yes
+checking for ld option to reload object files... -r
+checking for BSD-compatible nm... nm
+checking whether ln -s works... yes
+checking how to recognize dependent libraries... pass_all
+checking for stdio.h... yes
+checking for stdlib.h... yes
+checking for string.h... yes
+checking for inttypes.h... yes
+checking for stdint.h... yes
+checking for strings.h... yes
+checking for sys/stat.h... yes
+checking for sys/types.h... yes
+checking for unistd.h... yes
+checking for dlfcn.h... yes
+checking the maximum length of command line arguments... 1572864
+checking command to parse nm output from gcc object... ok
+checking for objdir... .libs
+checking for ar... ar
+checking for ranlib... ranlib
+checking for strip... strip
+checking if gcc supports -fno-rtti -fno-exceptions... no
+checking for gcc option to produce PIC... -fPIC
+checking if gcc PIC flag -fPIC works... yes
+checking if gcc static flag -static works... no
+checking if gcc supports -c -o file.o... yes
+checking whether the gcc linker (ld -m elf_x86_64) supports shared libraries... yes
+checking whether -lc should be explicitly linked in... no
+checking dynamic linker characteristics... GNU/Linux ld.so
+checking how to hardcode library paths into programs... immediate
+checking whether stripping libraries is possible... yes
+checking if libtool supports shared libraries... yes
+checking whether to build shared libraries... yes
+checking whether to build static libraries... no
+
+creating libtool
+appending configuration tag "CXX" to libtool
+checking whether the g++ linker (ld -m elf_x86_64) supports shared libraries... yes
+checking for g++ option to produce PIC... 
+checking if g++ static flag  works... yes
+checking if g++ supports -c -o file.o... yes
+checking whether the g++ linker (ld -m elf_x86_64) supports shared libraries... yes
+checking dynamic linker characteristics... GNU/Linux ld.so
+(cached) (cached) checking how to hardcode library paths into programs... unsupported
+
+Generating files
+configure: creating build directories
+configure: creating Makefile
+configure: patching config.h.in
+configure: creating ./config.status
+config.status: creating config.h
+config.status: config.h is unchanged
+find . -name \*.gcno -o -name \*.gcda | xargs rm -f
+find . -name \*.lo -o -name \*.o -o -name \*.dep | xargs rm -f
+find . -name \*.la -o -name \*.a | xargs rm -f
+find . -name \*.so | xargs rm -f
+find . -name .libs -a -type d|xargs rm -rf
+rm -f libphp.la      modules/* libs/*
+rm -f ext/opcache/jit/ir/gen_ir_fold_hash
+rm -f ext/opcache/jit/ir/minilua
+rm -f ext/opcache/jit/ir/ir_fold_hash.h
+rm -f ext/opcache/jit/ir/ir_emit_x86.h
+rm -f ext/opcache/jit/ir/ir_emit_aarch64.h
+/nix/store/3hgg7pr65imdrifqqh3flg3arvkc2r22-bash-5.3p3/bin/bash /home/gate/codetracer-php-recorder/ext/libtool --tag=CC --mode=compile gcc -I. -I/home/gate/codetracer-php-recorder/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/main -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/TSRM -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/Zend -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext/date/lib  -DHAVE_CONFIG_H  -I/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim/include -D_GNU_SOURCE    -DZEND_COMPILE_DL_EXT=1 -c /home/gate/codetracer-php-recorder/ext/codetracer_php.c -o codetracer_php.lo  -MMD -MF codetracer_php.dep -MT codetracer_php.lo
+mkdir .libs
+ gcc -I. -I/home/gate/codetracer-php-recorder/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/main -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/TSRM -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/Zend -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext/date/lib -DHAVE_CONFIG_H -I/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim/include -D_GNU_SOURCE -DZEND_COMPILE_DL_EXT=1 -c /home/gate/codetracer-php-recorder/ext/codetracer_php.c -MMD -MF codetracer_php.dep -MT codetracer_php.lo  -fPIC -DPIC -o .libs/codetracer_php.o
+/nix/store/3hgg7pr65imdrifqqh3flg3arvkc2r22-bash-5.3p3/bin/bash /home/gate/codetracer-php-recorder/ext/libtool --tag=CC --mode=link gcc -shared -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/main -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/TSRM -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/Zend -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext -I/nix/store/my06g9lg1cm90vdxrmqry7fp9jla8j8s-php-8.4.21-dev/include/php/ext/date/lib  -DHAVE_CONFIG_H  -I/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim/include -D_GNU_SOURCE  -L/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim -lcodetracer_trace_writer -lzstd -lm -ldl -lpthread  -o codetracer.la -export-dynamic -avoid-version -prefer-pic -module -rpath /home/gate/codetracer-php-recorder/ext/modules  codetracer_php.lo 
+gcc -shared  .libs/codetracer_php.o  -L/home/gate/codetracer-php-recorder/../codetracer-trace-format-nim -lcodetracer_trace_writer -lzstd -lm -ldl -lpthread  -Wl,-soname -Wl,codetracer.so -o .libs/codetracer.so
+creating codetracer.la
+(cd .libs && rm -f codetracer.la && ln -s ../codetracer.la codetracer.la)
+/nix/store/3hgg7pr65imdrifqqh3flg3arvkc2r22-bash-5.3p3/bin/bash /home/gate/codetracer-php-recorder/ext/libtool --tag=CC --mode=install cp ./codetracer.la /home/gate/codetracer-php-recorder/ext/modules
+cp ./.libs/codetracer.so /home/gate/codetracer-php-recorder/ext/modules/codetracer.so
+cp ./.libs/codetracer.lai /home/gate/codetracer-php-recorder/ext/modules/codetracer.la
+PATH="$PATH:/sbin" ldconfig -n /home/gate/codetracer-php-recorder/ext/modules
+----------------------------------------------------------------------
+Libraries have been installed in:
+   /home/gate/codetracer-php-recorder/ext/modules
+
+If you ever happen to want to link against installed libraries
+in a given directory, LIBDIR, you must either use libtool, and
+specify the full pathname of the library, or use the `-LLIBDIR'
+flag during linking and do at least one of the following:
+   - add LIBDIR to the `LD_LIBRARY_PATH' environment variable
+     during execution
+   - add LIBDIR to the `LD_RUN_PATH' environment variable
+     during linking
+   - use the `-Wl,--rpath -Wl,LIBDIR' linker flag
+   - have your system administrator add LIBDIR to `/etc/ld.so.conf'
+
+See any operating system documentation about shared libraries for
+more information, such as the ld(1) and ld.so(8) manual pages.
+----------------------------------------------------------------------
+
+Build complete.
+Don't forget to run 'make test'.
+
+
+Extension built: modules/codetracer.so
+Linked against: /home/gate/codetracer-php-recorder/../codetracer-trace-format-nim/libcodetracer_trace_writer.so (Nim CTFS V4 multi-stream writer)
+Test with: php -d extension=/home/gate/codetracer-php-recorder/ext/modules/codetracer.so -r 'phpinfo();' | grep codetracer
+LD_LIBRARY_PATH="${TRACE_FORMAT_NIM_DIR}:${LD_LIBRARY_PATH:-}" php -d extension=ext/modules/codetracer.so tests/test_request_spans.php
+
+==> php_builtin_server_requests_land_in_one_container
+  PASS: served GET /api/users
+  PASS: served POST /api/users
+  PASS: served GET /api/users/2
+  PASS: served GET /api/users/999
+  PASS: served GET /api/boom
+  PASS: exactly one container for a single-worker server
+  PASS: one span per request
+  PASS: span ids are 1..N within the container
+  PASS: an open record and a settled record per request
+  PASS: record 0 is the open record
+  PASS: record 1 is the settled record
+  PASS: open and settled records share span id
+  PASS: open record has no end_step
+  PASS: open record has no end time
+  PASS: record 2 is the open record
+  PASS: record 3 is the settled record
+  PASS: open and settled records share span id
+  PASS: open record has no end_step
+  PASS: open record has no end time
+  PASS: record 4 is the open record
+  PASS: record 5 is the settled record
+  PASS: open and settled records share span id
+  PASS: open record has no end_step
+  PASS: open record has no end time
+  PASS: record 6 is the open record
+  PASS: record 7 is the settled record
+  PASS: open and settled records share span id
+  PASS: open record has no end_step
+  PASS: open record has no end time
+  PASS: record 8 is the open record
+  PASS: record 9 is the settled record
+  PASS: open and settled records share span id
+  PASS: open record has no end_step
+  PASS: open record has no end time
+  PASS: the recording captured steps at all
+  PASS: span 0 (GET /api/users): span_type
+  PASS: span 0 (GET /api/users): settled reader returned a closed record
+  PASS: span 0 (GET /api/users): span must be inline-bound
+  PASS: span 0 (GET /api/users): a request shares the worker's timeline
+  PASS: span 0 (GET /api/users): PHP serves one request at a time per worker
+  PASS: span 0 (GET /api/users): requests in one worker never overlap
+  PASS: span 0 (GET /api/users): wall-clock start recorded
+  PASS: span 0 (GET /api/users): end precedes start
+  PASS: span 0 (GET /api/users): v1 spans are flat
+  PASS: span 0 (GET /api/users): required metadata keys, in order
+  PASS: span 0 (GET /api/users): http.method
+  PASS: span 0 (GET /api/users): http.url
+  PASS: span 0 (GET /api/users): http.status_code is numeric text
+  PASS: span 0 (GET /api/users): http.duration_ms is numeric text
+  PASS: span 0 (GET /api/users): label
+  PASS: span 0 (GET /api/users): method
+  PASS: span 0 (GET /api/users): url
+  PASS: span 0 (GET /api/users): status
+  PASS: span 0 (GET /api/users): span status (2=error, 1=ok)
+  PASS: span 0 (GET /api/users): error.message present only for the 5xx
+  PASS: span 0 (GET /api/users): start_step 1 outside the container (167 steps)
+  PASS: span 0 (GET /api/users): end_step outside the container
+  PASS: span 0 (GET /api/users): step range is empty (1..28)
+  PASS: span 1 (POST /api/users): span_type
+  PASS: span 1 (POST /api/users): settled reader returned a closed record
+  PASS: span 1 (POST /api/users): span must be inline-bound
+  PASS: span 1 (POST /api/users): a request shares the worker's timeline
+  PASS: span 1 (POST /api/users): PHP serves one request at a time per worker
+  PASS: span 1 (POST /api/users): requests in one worker never overlap
+  PASS: span 1 (POST /api/users): wall-clock start recorded
+  PASS: span 1 (POST /api/users): end precedes start
+  PASS: span 1 (POST /api/users): v1 spans are flat
+  PASS: span 1 (POST /api/users): required metadata keys, in order
+  PASS: span 1 (POST /api/users): http.method
+  PASS: span 1 (POST /api/users): http.url
+  PASS: span 1 (POST /api/users): http.status_code is numeric text
+  PASS: span 1 (POST /api/users): http.duration_ms is numeric text
+  PASS: span 1 (POST /api/users): label
+  PASS: span 1 (POST /api/users): method
+  PASS: span 1 (POST /api/users): url
+  PASS: span 1 (POST /api/users): status
+  PASS: span 1 (POST /api/users): span status (2=error, 1=ok)
+  PASS: span 1 (POST /api/users): error.message present only for the 5xx
+  PASS: span 1 (POST /api/users): start_step 29 outside the container (167 steps)
+  PASS: span 1 (POST /api/users): end_step outside the container
+  PASS: span 1 (POST /api/users): step range is empty (29..55)
+  PASS: span 1 (POST /api/users): starts at 29 but the previous request only ended at 28 — sequentially served requests must not share steps
+  PASS: span 2 (GET /api/users/2): span_type
+  PASS: span 2 (GET /api/users/2): settled reader returned a closed record
+  PASS: span 2 (GET /api/users/2): span must be inline-bound
+  PASS: span 2 (GET /api/users/2): a request shares the worker's timeline
+  PASS: span 2 (GET /api/users/2): PHP serves one request at a time per worker
+  PASS: span 2 (GET /api/users/2): requests in one worker never overlap
+  PASS: span 2 (GET /api/users/2): wall-clock start recorded
+  PASS: span 2 (GET /api/users/2): end precedes start
+  PASS: span 2 (GET /api/users/2): v1 spans are flat
+  PASS: span 2 (GET /api/users/2): required metadata keys, in order
+  PASS: span 2 (GET /api/users/2): http.method
+  PASS: span 2 (GET /api/users/2): http.url
+  PASS: span 2 (GET /api/users/2): http.status_code is numeric text
+  PASS: span 2 (GET /api/users/2): http.duration_ms is numeric text
+  PASS: span 2 (GET /api/users/2): label
+  PASS: span 2 (GET /api/users/2): method
+  PASS: span 2 (GET /api/users/2): url
+  PASS: span 2 (GET /api/users/2): status
+  PASS: span 2 (GET /api/users/2): span status (2=error, 1=ok)
+  PASS: span 2 (GET /api/users/2): error.message present only for the 5xx
+  PASS: span 2 (GET /api/users/2): start_step 56 outside the container (167 steps)
+  PASS: span 2 (GET /api/users/2): end_step outside the container
+  PASS: span 2 (GET /api/users/2): step range is empty (56..92)
+  PASS: span 2 (GET /api/users/2): starts at 56 but the previous request only ended at 55 — sequentially served requests must not share steps
+  PASS: span 3 (GET /api/users/999): span_type
+  PASS: span 3 (GET /api/users/999): settled reader returned a closed record
+  PASS: span 3 (GET /api/users/999): span must be inline-bound
+  PASS: span 3 (GET /api/users/999): a request shares the worker's timeline
+  PASS: span 3 (GET /api/users/999): PHP serves one request at a time per worker
+  PASS: span 3 (GET /api/users/999): requests in one worker never overlap
+  PASS: span 3 (GET /api/users/999): wall-clock start recorded
+  PASS: span 3 (GET /api/users/999): end precedes start
+  PASS: span 3 (GET /api/users/999): v1 spans are flat
+  PASS: span 3 (GET /api/users/999): required metadata keys, in order
+  PASS: span 3 (GET /api/users/999): http.method
+  PASS: span 3 (GET /api/users/999): http.url
+  PASS: span 3 (GET /api/users/999): http.status_code is numeric text
+  PASS: span 3 (GET /api/users/999): http.duration_ms is numeric text
+  PASS: span 3 (GET /api/users/999): label
+  PASS: span 3 (GET /api/users/999): method
+  PASS: span 3 (GET /api/users/999): url
+  PASS: span 3 (GET /api/users/999): status
+  PASS: span 3 (GET /api/users/999): span status (2=error, 1=ok)
+  PASS: span 3 (GET /api/users/999): error.message present only for the 5xx
+  PASS: span 3 (GET /api/users/999): start_step 93 outside the container (167 steps)
+  PASS: span 3 (GET /api/users/999): end_step outside the container
+  PASS: span 3 (GET /api/users/999): step range is empty (93..130)
+  PASS: span 3 (GET /api/users/999): starts at 93 but the previous request only ended at 92 — sequentially served requests must not share steps
+  PASS: span 4 (GET /api/boom): span_type
+  PASS: span 4 (GET /api/boom): settled reader returned a closed record
+  PASS: span 4 (GET /api/boom): span must be inline-bound
+  PASS: span 4 (GET /api/boom): a request shares the worker's timeline
+  PASS: span 4 (GET /api/boom): PHP serves one request at a time per worker
+  PASS: span 4 (GET /api/boom): requests in one worker never overlap
+  PASS: span 4 (GET /api/boom): wall-clock start recorded
+  PASS: span 4 (GET /api/boom): end precedes start
+  PASS: span 4 (GET /api/boom): v1 spans are flat
+  PASS: span 4 (GET /api/boom): required metadata keys, in order
+  PASS: span 4 (GET /api/boom): http.method
+  PASS: span 4 (GET /api/boom): http.url
+  PASS: span 4 (GET /api/boom): http.status_code is numeric text
+  PASS: span 4 (GET /api/boom): http.duration_ms is numeric text
+  PASS: span 4 (GET /api/boom): label
+  PASS: span 4 (GET /api/boom): method
+  PASS: span 4 (GET /api/boom): url
+  PASS: span 4 (GET /api/boom): status
+  PASS: span 4 (GET /api/boom): span status (2=error, 1=ok)
+  PASS: span 4 (GET /api/boom): error.message present only for the 5xx
+  PASS: span 4 (GET /api/boom): start_step 131 outside the container (167 steps)
+  PASS: span 4 (GET /api/boom): end_step outside the container
+  PASS: span 4 (GET /api/boom): step range is empty (131..166)
+  PASS: span 4 (GET /api/boom): starts at 131 but the previous request only ended at 130 — sequentially served requests must not share steps
+  PASS: no session_manifest.jsonl / *.jsonl sidecar written
+
+==> php_fpm_multi_worker_requests_all_appear
+  PASS: all 24 concurrent requests were served
+  PASS: the load was spread over at least two worker recordings, got 4 (/tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9578/app.ct, /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9579/app.ct, /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9580/app.ct, /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9581/app.ct)
+
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9578/app.ct holds spans
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9578/app.ct: span ids are 1..N
+  PASS: worker_9578 span 0: span_type
+  PASS: worker_9578 span 0: settled reader returned a closed record
+  PASS: worker_9578 span 0: span must be inline-bound
+  PASS: worker_9578 span 0: a request shares the worker's timeline
+  PASS: worker_9578 span 0: PHP serves one request at a time per worker
+  PASS: worker_9578 span 0: requests in one worker never overlap
+  PASS: worker_9578 span 0: wall-clock start recorded
+  PASS: worker_9578 span 0: end precedes start
+  PASS: worker_9578 span 0: v1 spans are flat
+  PASS: worker_9578 span 0: required metadata keys, in order
+  PASS: worker_9578 span 0: http.method
+  PASS: worker_9578 span 0: http.url
+  PASS: worker_9578 span 0: http.status_code is numeric text
+  PASS: worker_9578 span 0: http.duration_ms is numeric text
+  PASS: worker_9578 span 0: label
+  PASS: worker_9578 span 0: appears only once
+  PASS: worker_9578 span 0: non-empty step range
+  PASS: worker_9578 span 1: span_type
+  PASS: worker_9578 span 1: settled reader returned a closed record
+  PASS: worker_9578 span 1: span must be inline-bound
+  PASS: worker_9578 span 1: a request shares the worker's timeline
+  PASS: worker_9578 span 1: PHP serves one request at a time per worker
+  PASS: worker_9578 span 1: requests in one worker never overlap
+  PASS: worker_9578 span 1: wall-clock start recorded
+  PASS: worker_9578 span 1: end precedes start
+  PASS: worker_9578 span 1: v1 spans are flat
+  PASS: worker_9578 span 1: required metadata keys, in order
+  PASS: worker_9578 span 1: http.method
+  PASS: worker_9578 span 1: http.url
+  PASS: worker_9578 span 1: http.status_code is numeric text
+  PASS: worker_9578 span 1: http.duration_ms is numeric text
+  PASS: worker_9578 span 1: label
+  PASS: worker_9578 span 1: appears only once
+  PASS: worker_9578 span 1: non-empty step range
+  PASS: worker_9578 span 1: overlaps its predecessor in the same worker
+  PASS: worker_9578 span 2: span_type
+  PASS: worker_9578 span 2: settled reader returned a closed record
+  PASS: worker_9578 span 2: span must be inline-bound
+  PASS: worker_9578 span 2: a request shares the worker's timeline
+  PASS: worker_9578 span 2: PHP serves one request at a time per worker
+  PASS: worker_9578 span 2: requests in one worker never overlap
+  PASS: worker_9578 span 2: wall-clock start recorded
+  PASS: worker_9578 span 2: end precedes start
+  PASS: worker_9578 span 2: v1 spans are flat
+  PASS: worker_9578 span 2: required metadata keys, in order
+  PASS: worker_9578 span 2: http.method
+  PASS: worker_9578 span 2: http.url
+  PASS: worker_9578 span 2: http.status_code is numeric text
+  PASS: worker_9578 span 2: http.duration_ms is numeric text
+  PASS: worker_9578 span 2: label
+  PASS: worker_9578 span 2: appears only once
+  PASS: worker_9578 span 2: non-empty step range
+  PASS: worker_9578 span 2: overlaps its predecessor in the same worker
+  PASS: worker_9578 span 3: span_type
+  PASS: worker_9578 span 3: settled reader returned a closed record
+  PASS: worker_9578 span 3: span must be inline-bound
+  PASS: worker_9578 span 3: a request shares the worker's timeline
+  PASS: worker_9578 span 3: PHP serves one request at a time per worker
+  PASS: worker_9578 span 3: requests in one worker never overlap
+  PASS: worker_9578 span 3: wall-clock start recorded
+  PASS: worker_9578 span 3: end precedes start
+  PASS: worker_9578 span 3: v1 spans are flat
+  PASS: worker_9578 span 3: required metadata keys, in order
+  PASS: worker_9578 span 3: http.method
+  PASS: worker_9578 span 3: http.url
+  PASS: worker_9578 span 3: http.status_code is numeric text
+  PASS: worker_9578 span 3: http.duration_ms is numeric text
+  PASS: worker_9578 span 3: label
+  PASS: worker_9578 span 3: appears only once
+  PASS: worker_9578 span 3: non-empty step range
+  PASS: worker_9578 span 3: overlaps its predecessor in the same worker
+  PASS: worker_9578 span 4: span_type
+  PASS: worker_9578 span 4: settled reader returned a closed record
+  PASS: worker_9578 span 4: span must be inline-bound
+  PASS: worker_9578 span 4: a request shares the worker's timeline
+  PASS: worker_9578 span 4: PHP serves one request at a time per worker
+  PASS: worker_9578 span 4: requests in one worker never overlap
+  PASS: worker_9578 span 4: wall-clock start recorded
+  PASS: worker_9578 span 4: end precedes start
+  PASS: worker_9578 span 4: v1 spans are flat
+  PASS: worker_9578 span 4: required metadata keys, in order
+  PASS: worker_9578 span 4: http.method
+  PASS: worker_9578 span 4: http.url
+  PASS: worker_9578 span 4: http.status_code is numeric text
+  PASS: worker_9578 span 4: http.duration_ms is numeric text
+  PASS: worker_9578 span 4: label
+  PASS: worker_9578 span 4: appears only once
+  PASS: worker_9578 span 4: non-empty step range
+  PASS: worker_9578 span 4: overlaps its predecessor in the same worker
+  PASS: worker_9578 span 5: span_type
+  PASS: worker_9578 span 5: settled reader returned a closed record
+  PASS: worker_9578 span 5: span must be inline-bound
+  PASS: worker_9578 span 5: a request shares the worker's timeline
+  PASS: worker_9578 span 5: PHP serves one request at a time per worker
+  PASS: worker_9578 span 5: requests in one worker never overlap
+  PASS: worker_9578 span 5: wall-clock start recorded
+  PASS: worker_9578 span 5: end precedes start
+  PASS: worker_9578 span 5: v1 spans are flat
+  PASS: worker_9578 span 5: required metadata keys, in order
+  PASS: worker_9578 span 5: http.method
+  PASS: worker_9578 span 5: http.url
+  PASS: worker_9578 span 5: http.status_code is numeric text
+  PASS: worker_9578 span 5: http.duration_ms is numeric text
+  PASS: worker_9578 span 5: label
+  PASS: worker_9578 span 5: appears only once
+  PASS: worker_9578 span 5: non-empty step range
+  PASS: worker_9578 span 5: overlaps its predecessor in the same worker
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9579/app.ct holds spans
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9579/app.ct: span ids are 1..N
+  PASS: worker_9579 span 0: span_type
+  PASS: worker_9579 span 0: settled reader returned a closed record
+  PASS: worker_9579 span 0: span must be inline-bound
+  PASS: worker_9579 span 0: a request shares the worker's timeline
+  PASS: worker_9579 span 0: PHP serves one request at a time per worker
+  PASS: worker_9579 span 0: requests in one worker never overlap
+  PASS: worker_9579 span 0: wall-clock start recorded
+  PASS: worker_9579 span 0: end precedes start
+  PASS: worker_9579 span 0: v1 spans are flat
+  PASS: worker_9579 span 0: required metadata keys, in order
+  PASS: worker_9579 span 0: http.method
+  PASS: worker_9579 span 0: http.url
+  PASS: worker_9579 span 0: http.status_code is numeric text
+  PASS: worker_9579 span 0: http.duration_ms is numeric text
+  PASS: worker_9579 span 0: label
+  PASS: worker_9579 span 0: appears only once
+  PASS: worker_9579 span 0: non-empty step range
+  PASS: worker_9579 span 1: span_type
+  PASS: worker_9579 span 1: settled reader returned a closed record
+  PASS: worker_9579 span 1: span must be inline-bound
+  PASS: worker_9579 span 1: a request shares the worker's timeline
+  PASS: worker_9579 span 1: PHP serves one request at a time per worker
+  PASS: worker_9579 span 1: requests in one worker never overlap
+  PASS: worker_9579 span 1: wall-clock start recorded
+  PASS: worker_9579 span 1: end precedes start
+  PASS: worker_9579 span 1: v1 spans are flat
+  PASS: worker_9579 span 1: required metadata keys, in order
+  PASS: worker_9579 span 1: http.method
+  PASS: worker_9579 span 1: http.url
+  PASS: worker_9579 span 1: http.status_code is numeric text
+  PASS: worker_9579 span 1: http.duration_ms is numeric text
+  PASS: worker_9579 span 1: label
+  PASS: worker_9579 span 1: appears only once
+  PASS: worker_9579 span 1: non-empty step range
+  PASS: worker_9579 span 1: overlaps its predecessor in the same worker
+  PASS: worker_9579 span 2: span_type
+  PASS: worker_9579 span 2: settled reader returned a closed record
+  PASS: worker_9579 span 2: span must be inline-bound
+  PASS: worker_9579 span 2: a request shares the worker's timeline
+  PASS: worker_9579 span 2: PHP serves one request at a time per worker
+  PASS: worker_9579 span 2: requests in one worker never overlap
+  PASS: worker_9579 span 2: wall-clock start recorded
+  PASS: worker_9579 span 2: end precedes start
+  PASS: worker_9579 span 2: v1 spans are flat
+  PASS: worker_9579 span 2: required metadata keys, in order
+  PASS: worker_9579 span 2: http.method
+  PASS: worker_9579 span 2: http.url
+  PASS: worker_9579 span 2: http.status_code is numeric text
+  PASS: worker_9579 span 2: http.duration_ms is numeric text
+  PASS: worker_9579 span 2: label
+  PASS: worker_9579 span 2: appears only once
+  PASS: worker_9579 span 2: non-empty step range
+  PASS: worker_9579 span 2: overlaps its predecessor in the same worker
+  PASS: worker_9579 span 3: span_type
+  PASS: worker_9579 span 3: settled reader returned a closed record
+  PASS: worker_9579 span 3: span must be inline-bound
+  PASS: worker_9579 span 3: a request shares the worker's timeline
+  PASS: worker_9579 span 3: PHP serves one request at a time per worker
+  PASS: worker_9579 span 3: requests in one worker never overlap
+  PASS: worker_9579 span 3: wall-clock start recorded
+  PASS: worker_9579 span 3: end precedes start
+  PASS: worker_9579 span 3: v1 spans are flat
+  PASS: worker_9579 span 3: required metadata keys, in order
+  PASS: worker_9579 span 3: http.method
+  PASS: worker_9579 span 3: http.url
+  PASS: worker_9579 span 3: http.status_code is numeric text
+  PASS: worker_9579 span 3: http.duration_ms is numeric text
+  PASS: worker_9579 span 3: label
+  PASS: worker_9579 span 3: appears only once
+  PASS: worker_9579 span 3: non-empty step range
+  PASS: worker_9579 span 3: overlaps its predecessor in the same worker
+  PASS: worker_9579 span 4: span_type
+  PASS: worker_9579 span 4: settled reader returned a closed record
+  PASS: worker_9579 span 4: span must be inline-bound
+  PASS: worker_9579 span 4: a request shares the worker's timeline
+  PASS: worker_9579 span 4: PHP serves one request at a time per worker
+  PASS: worker_9579 span 4: requests in one worker never overlap
+  PASS: worker_9579 span 4: wall-clock start recorded
+  PASS: worker_9579 span 4: end precedes start
+  PASS: worker_9579 span 4: v1 spans are flat
+  PASS: worker_9579 span 4: required metadata keys, in order
+  PASS: worker_9579 span 4: http.method
+  PASS: worker_9579 span 4: http.url
+  PASS: worker_9579 span 4: http.status_code is numeric text
+  PASS: worker_9579 span 4: http.duration_ms is numeric text
+  PASS: worker_9579 span 4: label
+  PASS: worker_9579 span 4: appears only once
+  PASS: worker_9579 span 4: non-empty step range
+  PASS: worker_9579 span 4: overlaps its predecessor in the same worker
+  PASS: worker_9579 span 5: span_type
+  PASS: worker_9579 span 5: settled reader returned a closed record
+  PASS: worker_9579 span 5: span must be inline-bound
+  PASS: worker_9579 span 5: a request shares the worker's timeline
+  PASS: worker_9579 span 5: PHP serves one request at a time per worker
+  PASS: worker_9579 span 5: requests in one worker never overlap
+  PASS: worker_9579 span 5: wall-clock start recorded
+  PASS: worker_9579 span 5: end precedes start
+  PASS: worker_9579 span 5: v1 spans are flat
+  PASS: worker_9579 span 5: required metadata keys, in order
+  PASS: worker_9579 span 5: http.method
+  PASS: worker_9579 span 5: http.url
+  PASS: worker_9579 span 5: http.status_code is numeric text
+  PASS: worker_9579 span 5: http.duration_ms is numeric text
+  PASS: worker_9579 span 5: label
+  PASS: worker_9579 span 5: appears only once
+  PASS: worker_9579 span 5: non-empty step range
+  PASS: worker_9579 span 5: overlaps its predecessor in the same worker
+  PASS: worker_9579 span 6: span_type
+  PASS: worker_9579 span 6: settled reader returned a closed record
+  PASS: worker_9579 span 6: span must be inline-bound
+  PASS: worker_9579 span 6: a request shares the worker's timeline
+  PASS: worker_9579 span 6: PHP serves one request at a time per worker
+  PASS: worker_9579 span 6: requests in one worker never overlap
+  PASS: worker_9579 span 6: wall-clock start recorded
+  PASS: worker_9579 span 6: end precedes start
+  PASS: worker_9579 span 6: v1 spans are flat
+  PASS: worker_9579 span 6: required metadata keys, in order
+  PASS: worker_9579 span 6: http.method
+  PASS: worker_9579 span 6: http.url
+  PASS: worker_9579 span 6: http.status_code is numeric text
+  PASS: worker_9579 span 6: http.duration_ms is numeric text
+  PASS: worker_9579 span 6: label
+  PASS: worker_9579 span 6: appears only once
+  PASS: worker_9579 span 6: non-empty step range
+  PASS: worker_9579 span 6: overlaps its predecessor in the same worker
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9580/app.ct holds spans
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9580/app.ct: span ids are 1..N
+  PASS: worker_9580 span 0: span_type
+  PASS: worker_9580 span 0: settled reader returned a closed record
+  PASS: worker_9580 span 0: span must be inline-bound
+  PASS: worker_9580 span 0: a request shares the worker's timeline
+  PASS: worker_9580 span 0: PHP serves one request at a time per worker
+  PASS: worker_9580 span 0: requests in one worker never overlap
+  PASS: worker_9580 span 0: wall-clock start recorded
+  PASS: worker_9580 span 0: end precedes start
+  PASS: worker_9580 span 0: v1 spans are flat
+  PASS: worker_9580 span 0: required metadata keys, in order
+  PASS: worker_9580 span 0: http.method
+  PASS: worker_9580 span 0: http.url
+  PASS: worker_9580 span 0: http.status_code is numeric text
+  PASS: worker_9580 span 0: http.duration_ms is numeric text
+  PASS: worker_9580 span 0: label
+  PASS: worker_9580 span 0: appears only once
+  PASS: worker_9580 span 0: non-empty step range
+  PASS: worker_9580 span 1: span_type
+  PASS: worker_9580 span 1: settled reader returned a closed record
+  PASS: worker_9580 span 1: span must be inline-bound
+  PASS: worker_9580 span 1: a request shares the worker's timeline
+  PASS: worker_9580 span 1: PHP serves one request at a time per worker
+  PASS: worker_9580 span 1: requests in one worker never overlap
+  PASS: worker_9580 span 1: wall-clock start recorded
+  PASS: worker_9580 span 1: end precedes start
+  PASS: worker_9580 span 1: v1 spans are flat
+  PASS: worker_9580 span 1: required metadata keys, in order
+  PASS: worker_9580 span 1: http.method
+  PASS: worker_9580 span 1: http.url
+  PASS: worker_9580 span 1: http.status_code is numeric text
+  PASS: worker_9580 span 1: http.duration_ms is numeric text
+  PASS: worker_9580 span 1: label
+  PASS: worker_9580 span 1: appears only once
+  PASS: worker_9580 span 1: non-empty step range
+  PASS: worker_9580 span 1: overlaps its predecessor in the same worker
+  PASS: worker_9580 span 2: span_type
+  PASS: worker_9580 span 2: settled reader returned a closed record
+  PASS: worker_9580 span 2: span must be inline-bound
+  PASS: worker_9580 span 2: a request shares the worker's timeline
+  PASS: worker_9580 span 2: PHP serves one request at a time per worker
+  PASS: worker_9580 span 2: requests in one worker never overlap
+  PASS: worker_9580 span 2: wall-clock start recorded
+  PASS: worker_9580 span 2: end precedes start
+  PASS: worker_9580 span 2: v1 spans are flat
+  PASS: worker_9580 span 2: required metadata keys, in order
+  PASS: worker_9580 span 2: http.method
+  PASS: worker_9580 span 2: http.url
+  PASS: worker_9580 span 2: http.status_code is numeric text
+  PASS: worker_9580 span 2: http.duration_ms is numeric text
+  PASS: worker_9580 span 2: label
+  PASS: worker_9580 span 2: appears only once
+  PASS: worker_9580 span 2: non-empty step range
+  PASS: worker_9580 span 2: overlaps its predecessor in the same worker
+  PASS: worker_9580 span 3: span_type
+  PASS: worker_9580 span 3: settled reader returned a closed record
+  PASS: worker_9580 span 3: span must be inline-bound
+  PASS: worker_9580 span 3: a request shares the worker's timeline
+  PASS: worker_9580 span 3: PHP serves one request at a time per worker
+  PASS: worker_9580 span 3: requests in one worker never overlap
+  PASS: worker_9580 span 3: wall-clock start recorded
+  PASS: worker_9580 span 3: end precedes start
+  PASS: worker_9580 span 3: v1 spans are flat
+  PASS: worker_9580 span 3: required metadata keys, in order
+  PASS: worker_9580 span 3: http.method
+  PASS: worker_9580 span 3: http.url
+  PASS: worker_9580 span 3: http.status_code is numeric text
+  PASS: worker_9580 span 3: http.duration_ms is numeric text
+  PASS: worker_9580 span 3: label
+  PASS: worker_9580 span 3: appears only once
+  PASS: worker_9580 span 3: non-empty step range
+  PASS: worker_9580 span 3: overlaps its predecessor in the same worker
+  PASS: worker_9580 span 4: span_type
+  PASS: worker_9580 span 4: settled reader returned a closed record
+  PASS: worker_9580 span 4: span must be inline-bound
+  PASS: worker_9580 span 4: a request shares the worker's timeline
+  PASS: worker_9580 span 4: PHP serves one request at a time per worker
+  PASS: worker_9580 span 4: requests in one worker never overlap
+  PASS: worker_9580 span 4: wall-clock start recorded
+  PASS: worker_9580 span 4: end precedes start
+  PASS: worker_9580 span 4: v1 spans are flat
+  PASS: worker_9580 span 4: required metadata keys, in order
+  PASS: worker_9580 span 4: http.method
+  PASS: worker_9580 span 4: http.url
+  PASS: worker_9580 span 4: http.status_code is numeric text
+  PASS: worker_9580 span 4: http.duration_ms is numeric text
+  PASS: worker_9580 span 4: label
+  PASS: worker_9580 span 4: appears only once
+  PASS: worker_9580 span 4: non-empty step range
+  PASS: worker_9580 span 4: overlaps its predecessor in the same worker
+  PASS: worker_9580 span 5: span_type
+  PASS: worker_9580 span 5: settled reader returned a closed record
+  PASS: worker_9580 span 5: span must be inline-bound
+  PASS: worker_9580 span 5: a request shares the worker's timeline
+  PASS: worker_9580 span 5: PHP serves one request at a time per worker
+  PASS: worker_9580 span 5: requests in one worker never overlap
+  PASS: worker_9580 span 5: wall-clock start recorded
+  PASS: worker_9580 span 5: end precedes start
+  PASS: worker_9580 span 5: v1 spans are flat
+  PASS: worker_9580 span 5: required metadata keys, in order
+  PASS: worker_9580 span 5: http.method
+  PASS: worker_9580 span 5: http.url
+  PASS: worker_9580 span 5: http.status_code is numeric text
+  PASS: worker_9580 span 5: http.duration_ms is numeric text
+  PASS: worker_9580 span 5: label
+  PASS: worker_9580 span 5: appears only once
+  PASS: worker_9580 span 5: non-empty step range
+  PASS: worker_9580 span 5: overlaps its predecessor in the same worker
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9581/app.ct holds spans
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpm_6004f313826e/worker_9581/app.ct: span ids are 1..N
+  PASS: worker_9581 span 0: span_type
+  PASS: worker_9581 span 0: settled reader returned a closed record
+  PASS: worker_9581 span 0: span must be inline-bound
+  PASS: worker_9581 span 0: a request shares the worker's timeline
+  PASS: worker_9581 span 0: PHP serves one request at a time per worker
+  PASS: worker_9581 span 0: requests in one worker never overlap
+  PASS: worker_9581 span 0: wall-clock start recorded
+  PASS: worker_9581 span 0: end precedes start
+  PASS: worker_9581 span 0: v1 spans are flat
+  PASS: worker_9581 span 0: required metadata keys, in order
+  PASS: worker_9581 span 0: http.method
+  PASS: worker_9581 span 0: http.url
+  PASS: worker_9581 span 0: http.status_code is numeric text
+  PASS: worker_9581 span 0: http.duration_ms is numeric text
+  PASS: worker_9581 span 0: label
+  PASS: worker_9581 span 0: appears only once
+  PASS: worker_9581 span 0: non-empty step range
+  PASS: worker_9581 span 1: span_type
+  PASS: worker_9581 span 1: settled reader returned a closed record
+  PASS: worker_9581 span 1: span must be inline-bound
+  PASS: worker_9581 span 1: a request shares the worker's timeline
+  PASS: worker_9581 span 1: PHP serves one request at a time per worker
+  PASS: worker_9581 span 1: requests in one worker never overlap
+  PASS: worker_9581 span 1: wall-clock start recorded
+  PASS: worker_9581 span 1: end precedes start
+  PASS: worker_9581 span 1: v1 spans are flat
+  PASS: worker_9581 span 1: required metadata keys, in order
+  PASS: worker_9581 span 1: http.method
+  PASS: worker_9581 span 1: http.url
+  PASS: worker_9581 span 1: http.status_code is numeric text
+  PASS: worker_9581 span 1: http.duration_ms is numeric text
+  PASS: worker_9581 span 1: label
+  PASS: worker_9581 span 1: appears only once
+  PASS: worker_9581 span 1: non-empty step range
+  PASS: worker_9581 span 1: overlaps its predecessor in the same worker
+  PASS: worker_9581 span 2: span_type
+  PASS: worker_9581 span 2: settled reader returned a closed record
+  PASS: worker_9581 span 2: span must be inline-bound
+  PASS: worker_9581 span 2: a request shares the worker's timeline
+  PASS: worker_9581 span 2: PHP serves one request at a time per worker
+  PASS: worker_9581 span 2: requests in one worker never overlap
+  PASS: worker_9581 span 2: wall-clock start recorded
+  PASS: worker_9581 span 2: end precedes start
+  PASS: worker_9581 span 2: v1 spans are flat
+  PASS: worker_9581 span 2: required metadata keys, in order
+  PASS: worker_9581 span 2: http.method
+  PASS: worker_9581 span 2: http.url
+  PASS: worker_9581 span 2: http.status_code is numeric text
+  PASS: worker_9581 span 2: http.duration_ms is numeric text
+  PASS: worker_9581 span 2: label
+  PASS: worker_9581 span 2: appears only once
+  PASS: worker_9581 span 2: non-empty step range
+  PASS: worker_9581 span 2: overlaps its predecessor in the same worker
+  PASS: worker_9581 span 3: span_type
+  PASS: worker_9581 span 3: settled reader returned a closed record
+  PASS: worker_9581 span 3: span must be inline-bound
+  PASS: worker_9581 span 3: a request shares the worker's timeline
+  PASS: worker_9581 span 3: PHP serves one request at a time per worker
+  PASS: worker_9581 span 3: requests in one worker never overlap
+  PASS: worker_9581 span 3: wall-clock start recorded
+  PASS: worker_9581 span 3: end precedes start
+  PASS: worker_9581 span 3: v1 spans are flat
+  PASS: worker_9581 span 3: required metadata keys, in order
+  PASS: worker_9581 span 3: http.method
+  PASS: worker_9581 span 3: http.url
+  PASS: worker_9581 span 3: http.status_code is numeric text
+  PASS: worker_9581 span 3: http.duration_ms is numeric text
+  PASS: worker_9581 span 3: label
+  PASS: worker_9581 span 3: appears only once
+  PASS: worker_9581 span 3: non-empty step range
+  PASS: worker_9581 span 3: overlaps its predecessor in the same worker
+  PASS: worker_9581 span 4: span_type
+  PASS: worker_9581 span 4: settled reader returned a closed record
+  PASS: worker_9581 span 4: span must be inline-bound
+  PASS: worker_9581 span 4: a request shares the worker's timeline
+  PASS: worker_9581 span 4: PHP serves one request at a time per worker
+  PASS: worker_9581 span 4: requests in one worker never overlap
+  PASS: worker_9581 span 4: wall-clock start recorded
+  PASS: worker_9581 span 4: end precedes start
+  PASS: worker_9581 span 4: v1 spans are flat
+  PASS: worker_9581 span 4: required metadata keys, in order
+  PASS: worker_9581 span 4: http.method
+  PASS: worker_9581 span 4: http.url
+  PASS: worker_9581 span 4: http.status_code is numeric text
+  PASS: worker_9581 span 4: http.duration_ms is numeric text
+  PASS: worker_9581 span 4: label
+  PASS: worker_9581 span 4: appears only once
+  PASS: worker_9581 span 4: non-empty step range
+  PASS: worker_9581 span 4: overlaps its predecessor in the same worker
+  PASS: every one of the 24 requests produced exactly one span
+  PASS: URL /api/users appears 4 times across the pool
+  PASS: URL /api/users/2 appears 4 times across the pool
+  PASS: URL /api/users/999 appears 4 times across the pool
+  PASS: URL /api/boom appears 4 times across the pool
+  PASS: URL /static/app.css appears 4 times across the pool
+  PASS: URL /api/reports/slow appears 4 times across the pool
+  PASS: no JSONL sidecar written by the pool
+
+==> php_fpm_default_control_timeout_still_writes_every_container
+  PASS: the pool really does run with php-fpm's default control timeout
+  PASS: all 24 concurrent requests were served
+  PASS: the load was spread over at least two workers, got 4
+  PASS: 4 worker(s) opened a recording but only 4 container(s) were written under a default process_control_timeout — the SIGQUIT/SIGTERM handler is what closes
+
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpmdefault_ad1544c304dd/worker_9587/app.ct holds spans
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpmdefault_ad1544c304dd/worker_9587/app.ct: span ids are 1..N
+  PASS: worker_9587 span 0: span_type
+  PASS: worker_9587 span 0: settled reader returned a closed record
+  PASS: worker_9587 span 0: span must be inline-bound
+  PASS: worker_9587 span 0: a request shares the worker's timeline
+  PASS: worker_9587 span 0: PHP serves one request at a time per worker
+  PASS: worker_9587 span 0: requests in one worker never overlap
+  PASS: worker_9587 span 0: wall-clock start recorded
+  PASS: worker_9587 span 0: end precedes start
+  PASS: worker_9587 span 0: v1 spans are flat
+  PASS: worker_9587 span 0: required metadata keys, in order
+  PASS: worker_9587 span 0: http.method
+  PASS: worker_9587 span 0: http.url
+  PASS: worker_9587 span 0: http.status_code is numeric text
+  PASS: worker_9587 span 0: http.duration_ms is numeric text
+  PASS: worker_9587 span 0: label
+  PASS: worker_9587 span 0: appears only once
+  PASS: worker_9587 span 1: span_type
+  PASS: worker_9587 span 1: settled reader returned a closed record
+  PASS: worker_9587 span 1: span must be inline-bound
+  PASS: worker_9587 span 1: a request shares the worker's timeline
+  PASS: worker_9587 span 1: PHP serves one request at a time per worker
+  PASS: worker_9587 span 1: requests in one worker never overlap
+  PASS: worker_9587 span 1: wall-clock start recorded
+  PASS: worker_9587 span 1: end precedes start
+  PASS: worker_9587 span 1: v1 spans are flat
+  PASS: worker_9587 span 1: required metadata keys, in order
+  PASS: worker_9587 span 1: http.method
+  PASS: worker_9587 span 1: http.url
+  PASS: worker_9587 span 1: http.status_code is numeric text
+  PASS: worker_9587 span 1: http.duration_ms is numeric text
+  PASS: worker_9587 span 1: label
+  PASS: worker_9587 span 1: appears only once
+  PASS: worker_9587 span 2: span_type
+  PASS: worker_9587 span 2: settled reader returned a closed record
+  PASS: worker_9587 span 2: span must be inline-bound
+  PASS: worker_9587 span 2: a request shares the worker's timeline
+  PASS: worker_9587 span 2: PHP serves one request at a time per worker
+  PASS: worker_9587 span 2: requests in one worker never overlap
+  PASS: worker_9587 span 2: wall-clock start recorded
+  PASS: worker_9587 span 2: end precedes start
+  PASS: worker_9587 span 2: v1 spans are flat
+  PASS: worker_9587 span 2: required metadata keys, in order
+  PASS: worker_9587 span 2: http.method
+  PASS: worker_9587 span 2: http.url
+  PASS: worker_9587 span 2: http.status_code is numeric text
+  PASS: worker_9587 span 2: http.duration_ms is numeric text
+  PASS: worker_9587 span 2: label
+  PASS: worker_9587 span 2: appears only once
+  PASS: worker_9587 span 3: span_type
+  PASS: worker_9587 span 3: settled reader returned a closed record
+  PASS: worker_9587 span 3: span must be inline-bound
+  PASS: worker_9587 span 3: a request shares the worker's timeline
+  PASS: worker_9587 span 3: PHP serves one request at a time per worker
+  PASS: worker_9587 span 3: requests in one worker never overlap
+  PASS: worker_9587 span 3: wall-clock start recorded
+  PASS: worker_9587 span 3: end precedes start
+  PASS: worker_9587 span 3: v1 spans are flat
+  PASS: worker_9587 span 3: required metadata keys, in order
+  PASS: worker_9587 span 3: http.method
+  PASS: worker_9587 span 3: http.url
+  PASS: worker_9587 span 3: http.status_code is numeric text
+  PASS: worker_9587 span 3: http.duration_ms is numeric text
+  PASS: worker_9587 span 3: label
+  PASS: worker_9587 span 3: appears only once
+  PASS: worker_9587 span 4: span_type
+  PASS: worker_9587 span 4: settled reader returned a closed record
+  PASS: worker_9587 span 4: span must be inline-bound
+  PASS: worker_9587 span 4: a request shares the worker's timeline
+  PASS: worker_9587 span 4: PHP serves one request at a time per worker
+  PASS: worker_9587 span 4: requests in one worker never overlap
+  PASS: worker_9587 span 4: wall-clock start recorded
+  PASS: worker_9587 span 4: end precedes start
+  PASS: worker_9587 span 4: v1 spans are flat
+  PASS: worker_9587 span 4: required metadata keys, in order
+  PASS: worker_9587 span 4: http.method
+  PASS: worker_9587 span 4: http.url
+  PASS: worker_9587 span 4: http.status_code is numeric text
+  PASS: worker_9587 span 4: http.duration_ms is numeric text
+  PASS: worker_9587 span 4: label
+  PASS: worker_9587 span 4: appears only once
+  PASS: worker_9587 span 5: span_type
+  PASS: worker_9587 span 5: settled reader returned a closed record
+  PASS: worker_9587 span 5: span must be inline-bound
+  PASS: worker_9587 span 5: a request shares the worker's timeline
+  PASS: worker_9587 span 5: PHP serves one request at a time per worker
+  PASS: worker_9587 span 5: requests in one worker never overlap
+  PASS: worker_9587 span 5: wall-clock start recorded
+  PASS: worker_9587 span 5: end precedes start
+  PASS: worker_9587 span 5: v1 spans are flat
+  PASS: worker_9587 span 5: required metadata keys, in order
+  PASS: worker_9587 span 5: http.method
+  PASS: worker_9587 span 5: http.url
+  PASS: worker_9587 span 5: http.status_code is numeric text
+  PASS: worker_9587 span 5: http.duration_ms is numeric text
+  PASS: worker_9587 span 5: label
+  PASS: worker_9587 span 5: appears only once
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpmdefault_ad1544c304dd/worker_9588/app.ct holds spans
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpmdefault_ad1544c304dd/worker_9588/app.ct: span ids are 1..N
+  PASS: worker_9588 span 0: span_type
+  PASS: worker_9588 span 0: settled reader returned a closed record
+  PASS: worker_9588 span 0: span must be inline-bound
+  PASS: worker_9588 span 0: a request shares the worker's timeline
+  PASS: worker_9588 span 0: PHP serves one request at a time per worker
+  PASS: worker_9588 span 0: requests in one worker never overlap
+  PASS: worker_9588 span 0: wall-clock start recorded
+  PASS: worker_9588 span 0: end precedes start
+  PASS: worker_9588 span 0: v1 spans are flat
+  PASS: worker_9588 span 0: required metadata keys, in order
+  PASS: worker_9588 span 0: http.method
+  PASS: worker_9588 span 0: http.url
+  PASS: worker_9588 span 0: http.status_code is numeric text
+  PASS: worker_9588 span 0: http.duration_ms is numeric text
+  PASS: worker_9588 span 0: label
+  PASS: worker_9588 span 0: appears only once
+  PASS: worker_9588 span 1: span_type
+  PASS: worker_9588 span 1: settled reader returned a closed record
+  PASS: worker_9588 span 1: span must be inline-bound
+  PASS: worker_9588 span 1: a request shares the worker's timeline
+  PASS: worker_9588 span 1: PHP serves one request at a time per worker
+  PASS: worker_9588 span 1: requests in one worker never overlap
+  PASS: worker_9588 span 1: wall-clock start recorded
+  PASS: worker_9588 span 1: end precedes start
+  PASS: worker_9588 span 1: v1 spans are flat
+  PASS: worker_9588 span 1: required metadata keys, in order
+  PASS: worker_9588 span 1: http.method
+  PASS: worker_9588 span 1: http.url
+  PASS: worker_9588 span 1: http.status_code is numeric text
+  PASS: worker_9588 span 1: http.duration_ms is numeric text
+  PASS: worker_9588 span 1: label
+  PASS: worker_9588 span 1: appears only once
+  PASS: worker_9588 span 2: span_type
+  PASS: worker_9588 span 2: settled reader returned a closed record
+  PASS: worker_9588 span 2: span must be inline-bound
+  PASS: worker_9588 span 2: a request shares the worker's timeline
+  PASS: worker_9588 span 2: PHP serves one request at a time per worker
+  PASS: worker_9588 span 2: requests in one worker never overlap
+  PASS: worker_9588 span 2: wall-clock start recorded
+  PASS: worker_9588 span 2: end precedes start
+  PASS: worker_9588 span 2: v1 spans are flat
+  PASS: worker_9588 span 2: required metadata keys, in order
+  PASS: worker_9588 span 2: http.method
+  PASS: worker_9588 span 2: http.url
+  PASS: worker_9588 span 2: http.status_code is numeric text
+  PASS: worker_9588 span 2: http.duration_ms is numeric text
+  PASS: worker_9588 span 2: label
+  PASS: worker_9588 span 2: appears only once
+  PASS: worker_9588 span 3: span_type
+  PASS: worker_9588 span 3: settled reader returned a closed record
+  PASS: worker_9588 span 3: span must be inline-bound
+  PASS: worker_9588 span 3: a request shares the worker's timeline
+  PASS: worker_9588 span 3: PHP serves one request at a time per worker
+  PASS: worker_9588 span 3: requests in one worker never overlap
+  PASS: worker_9588 span 3: wall-clock start recorded
+  PASS: worker_9588 span 3: end precedes start
+  PASS: worker_9588 span 3: v1 spans are flat
+  PASS: worker_9588 span 3: required metadata keys, in order
+  PASS: worker_9588 span 3: http.method
+  PASS: worker_9588 span 3: http.url
+  PASS: worker_9588 span 3: http.status_code is numeric text
+  PASS: worker_9588 span 3: http.duration_ms is numeric text
+  PASS: worker_9588 span 3: label
+  PASS: worker_9588 span 3: appears only once
+  PASS: worker_9588 span 4: span_type
+  PASS: worker_9588 span 4: settled reader returned a closed record
+  PASS: worker_9588 span 4: span must be inline-bound
+  PASS: worker_9588 span 4: a request shares the worker's timeline
+  PASS: worker_9588 span 4: PHP serves one request at a time per worker
+  PASS: worker_9588 span 4: requests in one worker never overlap
+  PASS: worker_9588 span 4: wall-clock start recorded
+  PASS: worker_9588 span 4: end precedes start
+  PASS: worker_9588 span 4: v1 spans are flat
+  PASS: worker_9588 span 4: required metadata keys, in order
+  PASS: worker_9588 span 4: http.method
+  PASS: worker_9588 span 4: http.url
+  PASS: worker_9588 span 4: http.status_code is numeric text
+  PASS: worker_9588 span 4: http.duration_ms is numeric text
+  PASS: worker_9588 span 4: label
+  PASS: worker_9588 span 4: appears only once
+  PASS: worker_9588 span 5: span_type
+  PASS: worker_9588 span 5: settled reader returned a closed record
+  PASS: worker_9588 span 5: span must be inline-bound
+  PASS: worker_9588 span 5: a request shares the worker's timeline
+  PASS: worker_9588 span 5: PHP serves one request at a time per worker
+  PASS: worker_9588 span 5: requests in one worker never overlap
+  PASS: worker_9588 span 5: wall-clock start recorded
+  PASS: worker_9588 span 5: end precedes start
+  PASS: worker_9588 span 5: v1 spans are flat
+  PASS: worker_9588 span 5: required metadata keys, in order
+  PASS: worker_9588 span 5: http.method
+  PASS: worker_9588 span 5: http.url
+  PASS: worker_9588 span 5: http.status_code is numeric text
+  PASS: worker_9588 span 5: http.duration_ms is numeric text
+  PASS: worker_9588 span 5: label
+  PASS: worker_9588 span 5: appears only once
+  PASS: worker_9588 span 6: span_type
+  PASS: worker_9588 span 6: settled reader returned a closed record
+  PASS: worker_9588 span 6: span must be inline-bound
+  PASS: worker_9588 span 6: a request shares the worker's timeline
+  PASS: worker_9588 span 6: PHP serves one request at a time per worker
+  PASS: worker_9588 span 6: requests in one worker never overlap
+  PASS: worker_9588 span 6: wall-clock start recorded
+  PASS: worker_9588 span 6: end precedes start
+  PASS: worker_9588 span 6: v1 spans are flat
+  PASS: worker_9588 span 6: required metadata keys, in order
+  PASS: worker_9588 span 6: http.method
+  PASS: worker_9588 span 6: http.url
+  PASS: worker_9588 span 6: http.status_code is numeric text
+  PASS: worker_9588 span 6: http.duration_ms is numeric text
+  PASS: worker_9588 span 6: label
+  PASS: worker_9588 span 6: appears only once
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpmdefault_ad1544c304dd/worker_9589/app.ct holds spans
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpmdefault_ad1544c304dd/worker_9589/app.ct: span ids are 1..N
+  PASS: worker_9589 span 0: span_type
+  PASS: worker_9589 span 0: settled reader returned a closed record
+  PASS: worker_9589 span 0: span must be inline-bound
+  PASS: worker_9589 span 0: a request shares the worker's timeline
+  PASS: worker_9589 span 0: PHP serves one request at a time per worker
+  PASS: worker_9589 span 0: requests in one worker never overlap
+  PASS: worker_9589 span 0: wall-clock start recorded
+  PASS: worker_9589 span 0: end precedes start
+  PASS: worker_9589 span 0: v1 spans are flat
+  PASS: worker_9589 span 0: required metadata keys, in order
+  PASS: worker_9589 span 0: http.method
+  PASS: worker_9589 span 0: http.url
+  PASS: worker_9589 span 0: http.status_code is numeric text
+  PASS: worker_9589 span 0: http.duration_ms is numeric text
+  PASS: worker_9589 span 0: label
+  PASS: worker_9589 span 0: appears only once
+  PASS: worker_9589 span 1: span_type
+  PASS: worker_9589 span 1: settled reader returned a closed record
+  PASS: worker_9589 span 1: span must be inline-bound
+  PASS: worker_9589 span 1: a request shares the worker's timeline
+  PASS: worker_9589 span 1: PHP serves one request at a time per worker
+  PASS: worker_9589 span 1: requests in one worker never overlap
+  PASS: worker_9589 span 1: wall-clock start recorded
+  PASS: worker_9589 span 1: end precedes start
+  PASS: worker_9589 span 1: v1 spans are flat
+  PASS: worker_9589 span 1: required metadata keys, in order
+  PASS: worker_9589 span 1: http.method
+  PASS: worker_9589 span 1: http.url
+  PASS: worker_9589 span 1: http.status_code is numeric text
+  PASS: worker_9589 span 1: http.duration_ms is numeric text
+  PASS: worker_9589 span 1: label
+  PASS: worker_9589 span 1: appears only once
+  PASS: worker_9589 span 2: span_type
+  PASS: worker_9589 span 2: settled reader returned a closed record
+  PASS: worker_9589 span 2: span must be inline-bound
+  PASS: worker_9589 span 2: a request shares the worker's timeline
+  PASS: worker_9589 span 2: PHP serves one request at a time per worker
+  PASS: worker_9589 span 2: requests in one worker never overlap
+  PASS: worker_9589 span 2: wall-clock start recorded
+  PASS: worker_9589 span 2: end precedes start
+  PASS: worker_9589 span 2: v1 spans are flat
+  PASS: worker_9589 span 2: required metadata keys, in order
+  PASS: worker_9589 span 2: http.method
+  PASS: worker_9589 span 2: http.url
+  PASS: worker_9589 span 2: http.status_code is numeric text
+  PASS: worker_9589 span 2: http.duration_ms is numeric text
+  PASS: worker_9589 span 2: label
+  PASS: worker_9589 span 2: appears only once
+  PASS: worker_9589 span 3: span_type
+  PASS: worker_9589 span 3: settled reader returned a closed record
+  PASS: worker_9589 span 3: span must be inline-bound
+  PASS: worker_9589 span 3: a request shares the worker's timeline
+  PASS: worker_9589 span 3: PHP serves one request at a time per worker
+  PASS: worker_9589 span 3: requests in one worker never overlap
+  PASS: worker_9589 span 3: wall-clock start recorded
+  PASS: worker_9589 span 3: end precedes start
+  PASS: worker_9589 span 3: v1 spans are flat
+  PASS: worker_9589 span 3: required metadata keys, in order
+  PASS: worker_9589 span 3: http.method
+  PASS: worker_9589 span 3: http.url
+  PASS: worker_9589 span 3: http.status_code is numeric text
+  PASS: worker_9589 span 3: http.duration_ms is numeric text
+  PASS: worker_9589 span 3: label
+  PASS: worker_9589 span 3: appears only once
+  PASS: worker_9589 span 4: span_type
+  PASS: worker_9589 span 4: settled reader returned a closed record
+  PASS: worker_9589 span 4: span must be inline-bound
+  PASS: worker_9589 span 4: a request shares the worker's timeline
+  PASS: worker_9589 span 4: PHP serves one request at a time per worker
+  PASS: worker_9589 span 4: requests in one worker never overlap
+  PASS: worker_9589 span 4: wall-clock start recorded
+  PASS: worker_9589 span 4: end precedes start
+  PASS: worker_9589 span 4: v1 spans are flat
+  PASS: worker_9589 span 4: required metadata keys, in order
+  PASS: worker_9589 span 4: http.method
+  PASS: worker_9589 span 4: http.url
+  PASS: worker_9589 span 4: http.status_code is numeric text
+  PASS: worker_9589 span 4: http.duration_ms is numeric text
+  PASS: worker_9589 span 4: label
+  PASS: worker_9589 span 4: appears only once
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpmdefault_ad1544c304dd/worker_9590/app.ct holds spans
+  PASS: container /tmp/nix-shell.DZbaoY/ct_php_fpmdefault_ad1544c304dd/worker_9590/app.ct: span ids are 1..N
+  PASS: worker_9590 span 0: span_type
+  PASS: worker_9590 span 0: settled reader returned a closed record
+  PASS: worker_9590 span 0: span must be inline-bound
+  PASS: worker_9590 span 0: a request shares the worker's timeline
+  PASS: worker_9590 span 0: PHP serves one request at a time per worker
+  PASS: worker_9590 span 0: requests in one worker never overlap
+  PASS: worker_9590 span 0: wall-clock start recorded
+  PASS: worker_9590 span 0: end precedes start
+  PASS: worker_9590 span 0: v1 spans are flat
+  PASS: worker_9590 span 0: required metadata keys, in order
+  PASS: worker_9590 span 0: http.method
+  PASS: worker_9590 span 0: http.url
+  PASS: worker_9590 span 0: http.status_code is numeric text
+  PASS: worker_9590 span 0: http.duration_ms is numeric text
+  PASS: worker_9590 span 0: label
+  PASS: worker_9590 span 0: appears only once
+  PASS: worker_9590 span 1: span_type
+  PASS: worker_9590 span 1: settled reader returned a closed record
+  PASS: worker_9590 span 1: span must be inline-bound
+  PASS: worker_9590 span 1: a request shares the worker's timeline
+  PASS: worker_9590 span 1: PHP serves one request at a time per worker
+  PASS: worker_9590 span 1: requests in one worker never overlap
+  PASS: worker_9590 span 1: wall-clock start recorded
+  PASS: worker_9590 span 1: end precedes start
+  PASS: worker_9590 span 1: v1 spans are flat
+  PASS: worker_9590 span 1: required metadata keys, in order
+  PASS: worker_9590 span 1: http.method
+  PASS: worker_9590 span 1: http.url
+  PASS: worker_9590 span 1: http.status_code is numeric text
+  PASS: worker_9590 span 1: http.duration_ms is numeric text
+  PASS: worker_9590 span 1: label
+  PASS: worker_9590 span 1: appears only once
+  PASS: worker_9590 span 2: span_type
+  PASS: worker_9590 span 2: settled reader returned a closed record
+  PASS: worker_9590 span 2: span must be inline-bound
+  PASS: worker_9590 span 2: a request shares the worker's timeline
+  PASS: worker_9590 span 2: PHP serves one request at a time per worker
+  PASS: worker_9590 span 2: requests in one worker never overlap
+  PASS: worker_9590 span 2: wall-clock start recorded
+  PASS: worker_9590 span 2: end precedes start
+  PASS: worker_9590 span 2: v1 spans are flat
+  PASS: worker_9590 span 2: required metadata keys, in order
+  PASS: worker_9590 span 2: http.method
+  PASS: worker_9590 span 2: http.url
+  PASS: worker_9590 span 2: http.status_code is numeric text
+  PASS: worker_9590 span 2: http.duration_ms is numeric text
+  PASS: worker_9590 span 2: label
+  PASS: worker_9590 span 2: appears only once
+  PASS: worker_9590 span 3: span_type
+  PASS: worker_9590 span 3: settled reader returned a closed record
+  PASS: worker_9590 span 3: span must be inline-bound
+  PASS: worker_9590 span 3: a request shares the worker's timeline
+  PASS: worker_9590 span 3: PHP serves one request at a time per worker
+  PASS: worker_9590 span 3: requests in one worker never overlap
+  PASS: worker_9590 span 3: wall-clock start recorded
+  PASS: worker_9590 span 3: end precedes start
+  PASS: worker_9590 span 3: v1 spans are flat
+  PASS: worker_9590 span 3: required metadata keys, in order
+  PASS: worker_9590 span 3: http.method
+  PASS: worker_9590 span 3: http.url
+  PASS: worker_9590 span 3: http.status_code is numeric text
+  PASS: worker_9590 span 3: http.duration_ms is numeric text
+  PASS: worker_9590 span 3: label
+  PASS: worker_9590 span 3: appears only once
+  PASS: worker_9590 span 4: span_type
+  PASS: worker_9590 span 4: settled reader returned a closed record
+  PASS: worker_9590 span 4: span must be inline-bound
+  PASS: worker_9590 span 4: a request shares the worker's timeline
+  PASS: worker_9590 span 4: PHP serves one request at a time per worker
+  PASS: worker_9590 span 4: requests in one worker never overlap
+  PASS: worker_9590 span 4: wall-clock start recorded
+  PASS: worker_9590 span 4: end precedes start
+  PASS: worker_9590 span 4: v1 spans are flat
+  PASS: worker_9590 span 4: required metadata keys, in order
+  PASS: worker_9590 span 4: http.method
+  PASS: worker_9590 span 4: http.url
+  PASS: worker_9590 span 4: http.status_code is numeric text
+  PASS: worker_9590 span 4: http.duration_ms is numeric text
+  PASS: worker_9590 span 4: label
+  PASS: worker_9590 span 4: appears only once
+  PASS: worker_9590 span 5: span_type
+  PASS: worker_9590 span 5: settled reader returned a closed record
+  PASS: worker_9590 span 5: span must be inline-bound
+  PASS: worker_9590 span 5: a request shares the worker's timeline
+  PASS: worker_9590 span 5: PHP serves one request at a time per worker
+  PASS: worker_9590 span 5: requests in one worker never overlap
+  PASS: worker_9590 span 5: wall-clock start recorded
+  PASS: worker_9590 span 5: end precedes start
+  PASS: worker_9590 span 5: v1 spans are flat
+  PASS: worker_9590 span 5: required metadata keys, in order
+  PASS: worker_9590 span 5: http.method
+  PASS: worker_9590 span 5: http.url
+  PASS: worker_9590 span 5: http.status_code is numeric text
+  PASS: worker_9590 span 5: http.duration_ms is numeric text
+  PASS: worker_9590 span 5: label
+  PASS: worker_9590 span 5: appears only once
+  PASS: every one of the 24 requests survived the hostile shutdown
+  PASS: URL /api/users appears 4 times across the pool
+  PASS: URL /api/users/2 appears 4 times across the pool
+  PASS: URL /api/users/999 appears 4 times across the pool
+  PASS: URL /api/boom appears 4 times across the pool
+  PASS: URL /static/app.css appears 4 times across the pool
+  PASS: URL /api/reports/slow appears 4 times across the pool
+
+==> php_interning_shared_across_requests
+  PASS: baseline: one container
+  PASS: 50 requests produced ONE container, not 50
+  PASS: 50 spans over the one worker recording
+  PASS: path table is the same size after 50 requests as after 1
+  PASS: the app's single file is interned exactly once for the worker
+  PASS: function table is the same size after 50 requests as after 1
+  PASS: varname table is the same size after 50 requests as after 1
+  PASS: type table is the same size after 50 requests as after 1
+  PASS: the only interned path is the app itself
+  PASS: no function name is interned twice
+  PASS: steps grew with the requests: 1851 steps for 50 requests vs 38 for 1
+  [evidence] 1 request:  paths=1 functions=7 steps=38
+  [evidence] 50 requests: paths=1 functions=7 steps=1851
+
+================================================================
+Tests: 1015, Passed: 1015, Failed: 0
+ALL REQUEST-SPAN TESTS PASSED
+--- end 2026-12-12T08:48:32Z  STEP S07 [merged] exit=0 duration=19s
+
+=== STEP S08 [merged]: dev shell writes nothing elsewhere (just test-dev-shell)
+    defined by: .github/workflows/ci.yml step 'Dev shell writes nothing into other repositories' (eph-linux-x64 leg only); Justfile recipe test-dev-shell
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc '/opt/gate/nixdev . -c just test-dev-shell'
+--- start 2026-12-12T08:48:32Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+bash tests/test_dev_shell_writes_nothing_elsewhere.sh
+PASS: entered from another repository the dev shell writes nothing there; from this one it installs its hooks
+--- end 2026-12-12T08:48:38Z  STEP S08 [merged] exit=0 duration=6s
+
+=== STEP S09 [merged]: pre-commit hooks (.pre-commit-config.yaml via prek) on the merge result staged against the base
+    defined by: .pre-commit-config.yaml (installed as the pre-commit hook by the dev shell; header: 'Run: prek run --all-files')
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc 'set -euo pipefail; H=$HOME/hookcheck-merged; rm -rf "$H"; git clone -q . "$H"; cd "$H"; git checkout -q --detach 834f69ff0cf8243c3dbca053445e575132de031a; git read-tree --reset -u 4013648068f8008a63bf9ba82752f4108f1f10eb; echo "HEAD=$(git rev-parse HEAD) staged-tree=$(git write-tree)"; git diff --staged --name-status; /opt/gate/nixdev /home/gate/codetracer-php-recorder -c bash -c 'prek --version && prek run --all-files --verbose''
+--- start 2026-12-12T08:48:38Z
+HEAD=834f69ff0cf8243c3dbca053445e575132de031a staged-tree=b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+M	README.md
+M	ext/codetracer_php.c
+M	tests/lib/ct_harness.php
+A	tests/programs/opcache/main.php
+A	tests/programs/opcache/preloaded.php
+M	tests/test_e2e.php
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+prek 0.2.17
+check for added large files..............................................Passed
+- hook id: check-added-large-files
+- duration: 0.00s
+ban added .ct recordings.............................(no files to check)Skipped
+--- end 2026-12-12T08:48:41Z  STEP S09 [merged] exit=0 duration=3s
+
+=== STEP S10 [merged]: format check (just format, then git diff --exit-code)
+    defined by: Justfile recipe format (declared no-op: 'nothing to format yet', repo-requirements §3)
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc '/opt/gate/nixdev . -c bash -c 'set -euo pipefail; just format; git diff --exit-code; echo "format: no tracked file changed"''
+--- start 2026-12-12T08:48:41Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+format: no tracked file changed
+--- end 2026-12-12T08:48:44Z  STEP S10 [merged] exit=0 duration=3s
+
+=== STEP S11 [merged]: flake checks (nix flake check: checks.x86_64-linux.pre-commit-check)
+    defined by: flake.nix checks.<system>.pre-commit-check (git-hooks.nix hook 'lint'); .pre-commit-config.yaml header: 'it runs wherever the flake's checks output is evaluated (nix flake check)'
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc '/opt/gate/nixcheck . -L'
+--- start 2026-12-12T08:48:44Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+evaluating flake...
+checking flake output 'checks'...
+checking derivation checks.x86_64-linux.pre-commit-check...
+derivation evaluated to /nix/store/svpziqy2aa41di96h89rb7xyipzmrqvl-pre-commit-run.drv
+checking flake output 'devShells'...
+checking derivation devShells.x86_64-linux.default...
+derivation evaluated to /nix/store/pymy68cs864cfxrx2k1i7l1z7ywszkwj-nix-shell.drv
+running 2 flake checks...
+copying path '/nix/store/bjgsr6vjn2zvp6xp28zf73ny8fnyy74b-gnu-config-2024-01-01' from 'https://cache.nixos.org'...
+copying path '/nix/store/90yw24gqmwph4xjp4mqhpx1y1gcrvqla-bzip2-1.0.8-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/9v1irc5cj2644cf3j5r3z7x833cablh5-expand-response-params' from 'https://cache.nixos.org'...
+copying path '/nix/store/3p87h6dn5i87i3iq9364imzbqgwvkg2p-diffutils-3.12' from 'https://cache.nixos.org'...
+copying path '/nix/store/nyy0bvgjwd98x7ih8pl6pr79qjljgsf7-file-5.45' from 'https://cache.nixos.org'...
+copying path '/nix/store/16wfacfgap3chf7mcjnd8dwi85dj4qqi-findutils-4.10.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/g043h47ws2x7icy7qmy7ggqhybbcfk9k-ed-1.22.4' from 'https://cache.nixos.org'...
+copying path '/nix/store/2xq9rayckw8zq26k274xxlikn77jn60j-gawk-5.3.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/vbah5c4rzy1q1hbqhginyxjhj8d4dj8j-gnumake-4.4.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/84yyzmxs7mb8nhkvcfv9n1l9irpb6mnq-gzip-1.14' from 'https://cache.nixos.org'...
+copying path '/nix/store/qyg62bc2xnpwz0fa9prqxvvk00zj4g9q-gnutar-1.35' from 'https://cache.nixos.org'...
+copying path '/nix/store/3h3vbisciry5r5rvwbmn4ij8fvy1zx4b-linux-headers-6.18' from 'https://cache.nixos.org'...
+copying path '/nix/store/c2p7haf4zzkbrir9zs662r68c5dmylbq-patchelf-0.15.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/zys6d102zp171wpwcs08g632886w2qxs-xz-5.8.2-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/0bdqq2z98kg2hfn3k60if6pb5fd5p10h-glibc-2.42-47-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/4k5wayklhvnfqzqp3kcff0g8gfi9hw1c-oniguruma-6.9.10-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/c9fc5jv4nm5c6n60k3m38n57c66hb9i0-binutils-2.44-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/1gzg2vdnhdbmbspyvw5gygn9hjjmlff0-gmp-6.3.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/wwij6563c6wbg4kzgjhng7vlhf7api19-patch-2.8' from 'https://cache.nixos.org'...
+copying path '/nix/store/y03z7y8cgdck7vk8qpim30vps4d22gzv-update-autotools-gnu-config-scripts-hook' from 'https://cache.nixos.org'...
+copying path '/nix/store/fgsvqffyvcpjqs093wwf2d6dzxnmnqnv-jq-1.8.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/56q5bvy8f9njwsqj723cjkfhaz70y5i7-isl-0.20' from 'https://cache.nixos.org'...
+copying path '/nix/store/v68a321jp4xqmbk0ly5yn1x4a3ky1y8a-mpfr-4.2.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/qnaw7i777j52fpgbl5pgmzkq85znp083-jq-1.8.1-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/d73i1fvhrqms0sbfrvqaynsr8iva216v-jq-1.8.1-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/47mn80zqpygykqailwzw8zlag4cgl75q-binutils-2.44' from 'https://cache.nixos.org'...
+copying path '/nix/store/0jwkg5vcr4b4zi5r5xlg4nizd7h26776-libmpc-1.3.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/lajqvvaxn87hc409wkxlzfq89ycf0pw4-stdenv-linux' from 'https://cache.nixos.org'...
+building '/nix/store/qa2khgz8f6kmd0fqnsl2w1hff3y3db06-pre-commit-config.json.drv'...
+pre-commit-config.json> Sourcing pytest-check-hook
+pre-commit-config.json> Using pytestCheckPhase
+copying path '/nix/store/rwalsamz4246k8f1zzxa54qx7w3fbzdg-glibc-2.42-47-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/mjf8jlq9grydcdvyw6hb063x5c34g5gf-gcc-15.2.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/i6ppbrlpp6yki8qvka7nyv091xa8dchx-binutils-wrapper-2.44' from 'https://cache.nixos.org'...
+copying path '/nix/store/a245z3cvf9x9sn0xlk6k8j9xhxbhda1z-gcc-wrapper-15.2.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/gidygr7l2i5kckd3zv9kfjcymxcycw6y-stdenv-linux' from 'https://cache.nixos.org'...
+building '/nix/store/svpziqy2aa41di96h89rb7xyipzmrqvl-pre-commit-run.drv'...
+pre-commit-run> Sourcing pytest-check-hook
+pre-commit-run> Using pytestCheckPhase
+pre-commit-run> Running phase: unpackPhase
+pre-commit-run> unpacking source archive /nix/store/3i54r08z9kmlil0h90hr2h5609v30jqh-vpgh1pigg414q263i3xm3giq5l6fw2a0-source
+pre-commit-run> source root is vpgh1pigg414q263i3xm3giq5l6fw2a0-source
+pre-commit-run> Running phase: patchPhase
+pre-commit-run> Running phase: updateAutotoolsGnuConfigScriptsPhase
+pre-commit-run> Running phase: configurePhase
+pre-commit-run> no configure script, doing nothing
+pre-commit-run> Running phase: buildPhase
+pre-commit-run> Running: $ pre-commit run --all-files
+pre-commit-run> Lint.....................................................................Failed
+pre-commit-run> - hook id: lint
+pre-commit-run> - exit code: 1
+pre-commit-run> 
+pre-commit-run> Executable `just` not found
+pre-commit-run> 
+error: failed to build attribute 'checks.x86_64-linux.pre-commit-check', build of '/nix/store/svpziqy2aa41di96h89rb7xyipzmrqvl-pre-commit-run.drv^*' failed: Cannot build '/nix/store/svpziqy2aa41di96h89rb7xyipzmrqvl-pre-commit-run.drv'.
+       Reason: builder failed with exit code 1.
+       Output paths:
+         /nix/store/i3svpdwshjbzxcgbp0y9gm7f3mg9krv6-pre-commit-run
+       Last 17 log lines:
+       > Sourcing pytest-check-hook
+       > Using pytestCheckPhase
+       > Running phase: unpackPhase
+       > unpacking source archive /nix/store/3i54r08z9kmlil0h90hr2h5609v30jqh-vpgh1pigg414q263i3xm3giq5l6fw2a0-source
+       > source root is vpgh1pigg414q263i3xm3giq5l6fw2a0-source
+       > Running phase: patchPhase
+       > Running phase: updateAutotoolsGnuConfigScriptsPhase
+       > Running phase: configurePhase
+       > no configure script, doing nothing
+       > Running phase: buildPhase
+       > Running: $ pre-commit run --all-files
+       > Lint.....................................................................Failed
+       > - hook id: lint
+       > - exit code: 1
+       >
+       > Executable `just` not found
+       >
+       For full logs, run:
+         nix log /nix/store/svpziqy2aa41di96h89rb7xyipzmrqvl-pre-commit-run.drv
+--- end 2026-12-12T08:48:54Z  STEP S11 [merged] exit=1 duration=10s
+
+=== STEP S12 [merged]: cross-repo-tests resolve job (scripts/codetracer-downstream-revision.sh)
+    defined by: .github/workflows/cross-repo-tests.yml job resolve, step 'Read the codetracer pin' (INPUT_REV empty on push/pull_request)
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/codetracer-php-recorder
+    HEAD: 4013648068f8008a63bf9ba82752f4108f1f10eb  tree: b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93
+$ bash -lc 'bash scripts/codetracer-downstream-revision.sh ""'
+--- start 2026-12-12T08:48:54Z
+codetracer revision: 339862f369692ea7297bbbff59aba6c6e335c70b (from /home/gate/codetracer-php-recorder/ci/downstream/repro.lock)
+rev=339862f369692ea7297bbbff59aba6c6e335c70b
+--- end 2026-12-12T08:48:54Z  STEP S12 [merged] exit=0 duration=0s
+
+=== SUMMARY [merged] (HEAD 4013648068f8008a63bf9ba82752f4108f1f10eb, finished 2026-12-12T08:48:54Z)
+S01 | PASS | exit=0   |     6s | setup dev env (flake devShells.default, sibling at the repro.lock pin)
+S02 | PASS | exit=0   |    41s | build Nim trace-format sibling artifacts
+S03 | PASS | exit=0   |     3s | lint (just lint)
+S04 | PASS | exit=0   |     3s | every test file is run (just test-orphans)
+S05 | PASS | exit=0   |     4s | downstream lane wiring (just test-downstream-lane)
+S06 | PASS | exit=0   |     3s | composer package metadata (CT_VERIFY_STRICT=1 just verify-composer)
+S07 | PASS | exit=0   |    19s | test (just test: build + extension, e2e, recorder-semantics, instrumenter, e2e-preprocessor, request-spans)
+S08 | PASS | exit=0   |     6s | dev shell writes nothing elsewhere (just test-dev-shell)
+S09 | PASS | exit=0   |     3s | pre-commit hooks (.pre-commit-config.yaml via prek) on the merge result staged against the base
+S10 | PASS | exit=0   |     3s | format check (just format, then git diff --exit-code)
+S11 | FAIL | exit=1   |    10s | flake checks (nix flake check: checks.x86_64-linux.pre-commit-check)
+S12 | PASS | exit=0   |     0s | cross-repo-tests resolve job (scripts/codetracer-downstream-revision.sh)
+steps requested: 12   steps that ran: 12   failed: 1
+
+################################################################################
+# GATE RUN: base   repo=/home/gate/base/codetracer-php-recorder   started 2026-12-12T08:49:56Z
+################################################################################
+$ id; uname -srm
+uid=30033(gate) gid=30033(gate) groups=30033(gate)
+Linux 6.18.44-fc-v1607 x86_64
+$ git rev-parse HEAD; git rev-parse 'HEAD^{tree}'   (at the start of this run)
+834f69ff0cf8243c3dbca053445e575132de031a
+157f024930b873a04c70785ad793b5db9de79151
+$ git status --porcelain --untracked-files=no | wc -l
+0
+steps in this run: S11
+
+=== STEP S11 [base]: flake checks (nix flake check: checks.x86_64-linux.pre-commit-check)
+    defined by: flake.nix checks.<system>.pre-commit-check (git-hooks.nix hook 'lint'); .pre-commit-config.yaml header: 'it runs wherever the flake's checks output is evaluated (nix flake check)'
+    user: gate (uid 30033); shell: bash -lc; cwd: /home/gate/base/codetracer-php-recorder
+    HEAD: 834f69ff0cf8243c3dbca053445e575132de031a  tree: 157f024930b873a04c70785ad793b5db9de79151
+$ bash -lc '/opt/gate/nixcheck . -L'
+--- start 2026-12-12T08:49:56Z
+warning: not writing modified lock file of flake 'git+file:///home/gate/base/codetracer-php-recorder':
+• Updated input 'codetracer-trace-format-nim':
+    'github:metacraft-labs/codetracer-trace-format-nim/25dd7ef8929cdbc19bc663af11fbfe50adcc0529?narHash=sha256-LJNI53gXrp7wOtBeEJ%2BQcmI29m552I1kw494JoDmOUA%3D' (2026-11-04)
+  → 'git+https://github.com/metacraft-labs/codetracer-trace-format-nim?ref=refs/heads/dev&rev=25dd7ef8929cdbc19bc663af11fbfe50adcc0529&shallow=1' (2026-11-04)
+• Updated input 'nixpkgs':
+    'github:NixOS/nixpkgs/687f05a9184cad4eaf905c48b63649e3a86f5433?narHash=sha256-vZJZjLo513IeI8hjzHFc6TDezUd4uCE2Eq4SNO3DNNg%3D' (2026-05-18)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=687f05a9184cad4eaf905c48b63649e3a86f5433&shallow=1' (2026-05-18)
+• Updated input 'pre-commit-hooks':
+    'github:cachix/git-hooks.nix/61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a?narHash=sha256-kTwur1wV%2B01SdqskVMSo6JMEpg71ps3HpbFY2GsflKs%3D' (2026-05-11)
+  → 'git+https://github.com/cachix/git-hooks.nix?ref=refs/heads/master&rev=61ab0e80d9c7ab14c256b5b453d8b3fb0189ba0a&shallow=1' (2026-05-11)
+• Updated input 'pre-commit-hooks/flake-compat':
+    'github:NixOS/flake-compat/5edf11c44bc78a0d334f6334cdaf7d60d732daab?narHash=sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns%3D' (2025-12-29)
+  → 'git+https://github.com/NixOS/flake-compat?ref=refs/heads/master&rev=5edf11c44bc78a0d334f6334cdaf7d60d732daab&shallow=1' (2025-12-29)
+• Updated input 'pre-commit-hooks/gitignore':
+    'github:hercules-ci/gitignore.nix/637db329424fd7e46cf4185293b9cc8c88c95394?narHash=sha256-HG2cCnktfHsKV0s4XW83gU3F57gaTljL9KNSuG6bnQs%3D' (2024-02-28)
+  → 'git+https://github.com/hercules-ci/gitignore.nix?ref=refs/heads/master&rev=637db329424fd7e46cf4185293b9cc8c88c95394&shallow=1' (2024-02-28)
+• Updated input 'pre-commit-hooks/nixpkgs':
+    'github:NixOS/nixpkgs/47472570b1e607482890801aeaf29bfb749884f6?narHash=sha256-Vy%2BG%2BF%2B3E/Tl%2BGMNgiHl9Pah2DgShmIUBJXmbiQPHbI%3D' (2026-02-02)
+  → 'git+https://github.com/NixOS/nixpkgs?ref=refs/heads/master&rev=47472570b1e607482890801aeaf29bfb749884f6&shallow=1' (2026-02-02)
+evaluating flake...
+checking flake output 'checks'...
+checking derivation checks.x86_64-linux.pre-commit-check...
+derivation evaluated to /nix/store/zfs7iwyqx3lzcl0z90afdacij5wyv5hj-pre-commit-run.drv
+checking flake output 'devShells'...
+checking derivation devShells.x86_64-linux.default...
+derivation evaluated to /nix/store/pymy68cs864cfxrx2k1i7l1z7ywszkwj-nix-shell.drv
+running 1 flake checks...
+building '/nix/store/zfs7iwyqx3lzcl0z90afdacij5wyv5hj-pre-commit-run.drv'...
+pre-commit-run> Sourcing pytest-check-hook
+pre-commit-run> Using pytestCheckPhase
+pre-commit-run> Running phase: unpackPhase
+pre-commit-run> unpacking source archive /nix/store/ivxdsgzkx3s7ip7my9zjnczjjgbqidsz-cv3iki7klynijm01q3hw5sv59shxnbl9-source
+pre-commit-run> source root is cv3iki7klynijm01q3hw5sv59shxnbl9-source
+pre-commit-run> Running phase: patchPhase
+pre-commit-run> Running phase: updateAutotoolsGnuConfigScriptsPhase
+pre-commit-run> Running phase: configurePhase
+pre-commit-run> no configure script, doing nothing
+pre-commit-run> Running phase: buildPhase
+pre-commit-run> Running: $ pre-commit run --all-files
+pre-commit-run> Lint.....................................................................Failed
+pre-commit-run> - hook id: lint
+pre-commit-run> - exit code: 1
+pre-commit-run> 
+pre-commit-run> Executable `just` not found
+pre-commit-run> 
+error: failed to build attribute 'checks.x86_64-linux.pre-commit-check', build of '/nix/store/zfs7iwyqx3lzcl0z90afdacij5wyv5hj-pre-commit-run.drv^*' failed: Cannot build '/nix/store/zfs7iwyqx3lzcl0z90afdacij5wyv5hj-pre-commit-run.drv'.
+       Reason: builder failed with exit code 1.
+       Output paths:
+         /nix/store/xbhrfqgysid96pxk7y47xcvcls1gp32z-pre-commit-run
+       Last 17 log lines:
+       > Sourcing pytest-check-hook
+       > Using pytestCheckPhase
+       > Running phase: unpackPhase
+       > unpacking source archive /nix/store/ivxdsgzkx3s7ip7my9zjnczjjgbqidsz-cv3iki7klynijm01q3hw5sv59shxnbl9-source
+       > source root is cv3iki7klynijm01q3hw5sv59shxnbl9-source
+       > Running phase: patchPhase
+       > Running phase: updateAutotoolsGnuConfigScriptsPhase
+       > Running phase: configurePhase
+       > no configure script, doing nothing
+       > Running phase: buildPhase
+       > Running: $ pre-commit run --all-files
+       > Lint.....................................................................Failed
+       > - hook id: lint
+       > - exit code: 1
+       >
+       > Executable `just` not found
+       >
+       For full logs, run:
+         nix log /nix/store/zfs7iwyqx3lzcl0z90afdacij5wyv5hj-pre-commit-run.drv
+--- end 2026-12-12T08:50:02Z  STEP S11 [base] exit=1 duration=6s
+
+=== SUMMARY [base] (HEAD 834f69ff0cf8243c3dbca053445e575132de031a, finished 2026-12-12T08:50:02Z)
+S11 | FAIL | exit=1   |     6s | flake checks (nix flake check: checks.x86_64-linux.pre-commit-check)
+steps requested: 1   steps that ran: 1   failed: 1
+
+################################################################################
+# RESULTS AND ANALYSIS (written after the runs above, 2026-12-12T08:51:53Z)
+################################################################################
+
+=== GATE DEFINITION AND STEP COUNT
+The repository has no AGENTS.md. Its declared landing gate (CI workflows, Justfile, pre-commit configuration, flake checks):
+  S01-S08  .github/workflows/ci.yml job lint-and-test: every check step, in CI order (S08 runs on the eph-linux-x64 leg only)
+  S09      .pre-commit-config.yaml: the only committed hook configuration. default_install_hook_types is unset, so it
+           installs a pre-commit hook only; there is no pre-push stage.
+  S10      Justfile 'format' (a declared no-op), checked as: the formatter changes no tracked file
+  S11      flake.nix checks.x86_64-linux.pre-commit-check (git-hooks.nix, hook 'lint'), run by 'nix flake check'
+  S12      .github/workflows/cross-repo-tests.yml job 'resolve'
+STEPS DEFINED: 12.  STEPS THAT RAN ON THE MERGED TREE: 12 (S01-S12).  PASS: 11.  FAIL: 1 (S11; pre-existing, see BASE COMPARISON).
+Not counted as steps because they check nothing: ci.yml 'Generate CI token' (mints a GitHub App token; the sibling is public and
+was cloned without one), and the failure-only steps 'Collect test artefacts on failure', 'Upload test logs on failure' and
+'Mirror test logs to S3 (non-blocking)' (if: failure(); they upload logs with secrets; nothing failed in the ci.yml steps).
+
+=== TEST SUITES INSIDE S07 (just test), merged tree, all run as uid 30033 (gate)
+  tests/test_extension.php           Tests: 6,    Passed: 6,    Failed: 0
+  tests/test_e2e.php                 Tests: 149,  Passed: 149,  Failed: 0, Skipped: 0   (includes the 18 opcache/main.php checks the input adds)
+  tests/test_recorder_semantics.php  Tests: 22,   Passed: 22,   Failed: 0, Skipped: 0
+  tests/test_instrumenter.php        Tests: 32,   Passed: 32,   Failed: 0
+  tests/test_e2e_preprocessor.php    Tests: 7,    Passed: 7,    Failed: 0
+  tests/test_request_spans.php       Tests: 1015, Passed: 1015, Failed: 0   (a real php -S and a real php-fpm pool)
+No suite reported a skipped test; nothing skipped because of root or non-root (convention (a)). S03 'php -l' checked 26 files,
+including both files the merge adds.
+
+=== S09 NOTE (pre-commit hooks on the staged merge, F2)
+Done by STAGING the merge result, not on an empty index: a clone at the base 834f69ff with the merged tree read into index and
+worktree (staged tree b92c4809). 6 staged paths, 2 of them ADDED (tests/programs/opcache/main.php, tests/programs/opcache/preloaded.php).
+  check-added-large-files --maxkb=1024: Passed (it checks the staged added files).
+  ban-added-ct-recordings: '(no files to check) Skipped'. Its filter is files: \.ct($|/) (devops-modules@6ba34072
+  .pre-commit-hooks.yaml). The merge adds no such path and the tree tracks none ('git ls-files | grep -cE "\.ct($|/)"' = 0),
+  so there was nothing for it to refuse. This is the hook's file filter, not a disabled check, and has nothing to do with root.
+CONTROL (not a gate step: scratch clone, nothing committed). The same staged merge plus an added empty probe.ct and an added
+1,100,000-byte probe-large.bin, same prek command. Both hooks FAIL and name the probes, so the S09 run did see the staged added files:
+  | M	README.md
+  | M	ext/codetracer_php.c
+  | A	probe-large.bin
+  | A	probe.ct
+  | M	tests/lib/ct_harness.php
+  | A	tests/programs/opcache/main.php
+  | A	tests/programs/opcache/preloaded.php
+  | M	tests/test_e2e.php
+  | check for added large files..............................................Failed
+  | - hook id: check-added-large-files
+  | - duration: 0.00s
+  | - exit code: 1
+  |   probe-large.bin (1074 KB) exceeds 1024 KB
+  | ban added .ct recordings.................................................Failed
+  | - hook id: ban-added-ct-recordings
+  | - duration: 0.04s
+  | - exit code: 1
+  |   REFUSED: this commit adds CodeTracer recording(s):
+  |     probe.ct
+  | 
+  |   Recordings are DERIVED artefacts and may not be committed here.
+  |   A committed recording pins a recorder version that nothing tracks, so it
+  |   silently goes stale and then fails as a content mismatch rather than as
+  |   "the recorder changed".
+  | 
+  |   Instead: have the test RECORD IT ON THE FLY.
+  | 
+  |   Exactly one repository is allowed to commit recordings --
+  |   codetracer-example-recordings -- which declares that by setting
+  | 
+  |     mcl.gitHooks.committedBinaries.allowCommittedCtRecordings = true;
+  | 
+  |   in its flake, or by omitting this hook id from its .pre-commit-config.yaml
+  |   with a comment saying why.  Do not set that here to make this message go
+  |   away.
+  | prek exit=1 (expected non-zero: both hooks must refuse the probes)
+
+=== CI MATRIX LEGS (F1): every job and matrix leg the repository's workflows define
+  ci.yml / lint-and-test / eph-linux-x64 ............ RUN: S01-S08 (this VM: x86_64 Linux, the repo's nix dev shell, user gate). The CI-only
+                                                       non-check steps (token minting; on-failure artefact upload/S3 mirror) were not run.
+  ci.yml / lint-and-test / eph-linux-arm64 .......... NOT RUN: needs an aarch64-linux host; this VM is x86_64, with no arm64 runner
+                                                       or emulator. It runs the same steps as x64 except test-dev-shell.
+  cross-repo-tests.yml / resolve .................... RUN: S12 (rev=339862f369692ea7297bbbff59aba6c6e335c70b from ci/downstream/repro.lock).
+  cross-repo-tests.yml / php-consumers .............. NOT RUN. It calls metacraft-labs/codetracer/.github/workflows/php-recorder-downstream.yml@dev
+                                                       (job 'codetracer PHP consumers', 180-min timeout), which clones private siblings with
+                                                       the CI GitHub App token ('Setup dev env + clone the private siblings';
+                                                       metacraft-labs/codetracer-native-recorder is not readable from this session) and builds
+                                                       codetracer's own dev env (the Attic caches are unreachable here). Also observed:
+                                                       codetracer's dev tip a7cddd8b has no .github/workflows/php-recorder-downstream.yml (the
+                                                       pin 339862f3 and codetracer's agents tip 2464e185 have it). So on GitHub the '@dev' call
+                                                       cannot currently resolve, at base and merge alike: the merge changes no workflow.
+  launcher-integration.yml / composer-bundling ...... NOT RUN: it clones metacraft-labs/codetracer-launcher@dev, which is not readable from
+                                                       this session (git asks for credentials; CI uses the GitHub App token). It is also not
+                                                       triggered for pull requests into agents (pull_request: branches-ignore: [agents]; it runs
+                                                       on push to main/dev/stable). It vendors this repository's src/, which the merge does
+                                                       not change.
+  publish-composer.yml / publish .................... NOT RUN: a release workflow (a v* tag push or manual dispatch; environment 'composer',
+                                                       secret COMPOSER_PACKAGIST_TOKEN), not a landing check. Its one check, that composer.json
+                                                       is valid JSON, is covered by S06 (JSON parse + composer validate).
+  flake checks for aarch64-linux, x86_64-darwin, aarch64-darwin ... NOT RUN: 'nix flake check' checks the current system (x86_64-linux);
+                                                       no such hosts here. ci.yml runs no flake check on any leg.
+  The workflows define no macOS, Windows or ci-reprobuild legs. The Reprobuild pre-push dispatcher that flake.nix mentions
+  ('repro hooks ensure --vcs') is not configured in this repository, and the repro tool is not in this VM: NOT RUN.
+
+=== BASE COMPARISON
+step | merged | base | note
+S11 flake checks (nix flake check) | merged: FAIL | base: FAIL | IDENTICAL (same check, same failure): checks.x86_64-linux.pre-commit-check,
+    derivation pre-commit-run, hook 'lint' (entry 'just lint', language system, no package): 'Executable `just` not found', exit code 1.
+    The Nix build sandbox has no just on PATH. flake.nix, flake.lock and the hook are unchanged by the merge. PRE-EXISTING (convention (b)).
+  merged (HEAD 4013648068f8008a63bf9ba82752f4108f1f10eb, tree b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93), full output in STEP S11 [merged]:
+    | === STEP S11 [merged]: flake checks (nix flake check: checks.x86_64-linux.pre-commit-check)
+    | pre-commit-run> Running: $ pre-commit run --all-files
+    | pre-commit-run> Lint.....................................................................Failed
+    | pre-commit-run> - hook id: lint
+    | pre-commit-run> - exit code: 1
+    | pre-commit-run> Executable `just` not found
+    | error: failed to build attribute 'checks.x86_64-linux.pre-commit-check', build of '/nix/store/svpziqy2aa41di96h89rb7xyipzmrqvl-pre-commit-run.drv^*' failed: Cannot build '/nix/store/svpziqy2aa41di96h89rb7xyipzmrqvl-pre-commit-run.drv'.
+    |        Reason: builder failed with exit code 1.
+    | --- end 2026-12-12T08:48:54Z  STEP S11 [merged] exit=1 duration=10s
+  base   (HEAD 834f69ff0cf8243c3dbca053445e575132de031a, tree 157f024930b873a04c70785ad793b5db9de79151), full output in STEP S11 [base]:
+    | === STEP S11 [base]: flake checks (nix flake check: checks.x86_64-linux.pre-commit-check)
+    | pre-commit-run> Running: $ pre-commit run --all-files
+    | pre-commit-run> Lint.....................................................................Failed
+    | pre-commit-run> - hook id: lint
+    | pre-commit-run> - exit code: 1
+    | pre-commit-run> Executable `just` not found
+    | error: failed to build attribute 'checks.x86_64-linux.pre-commit-check', build of '/nix/store/zfs7iwyqx3lzcl0z90afdacij5wyv5hj-pre-commit-run.drv^*' failed: Cannot build '/nix/store/zfs7iwyqx3lzcl0z90afdacij5wyv5hj-pre-commit-run.drv'.
+    |        Reason: builder failed with exit code 1.
+    | --- end 2026-12-12T08:50:02Z  STEP S11 [base] exit=1 duration=6s
+No other step failed on the merged tree, so no other step was run at base.
+
+=== VERDICT
+TESTED TREE b92c4809c5c1dcc53e42ac2f63eea696f7d2fb93 (merge commit 4013648068f8008a63bf9ba82752f4108f1f10eb on base 834f69ff).
+Steps run on the merged tree: 12 of 12. PASS: 11. FAIL: 1 (S11 nix flake check), identical at base, so pre-existing.
+Every step that exercises the merged code passed: build, lint, the six test suites, hooks, wiring checks.
+Legs NOT RUN (listed above, with reasons): ci.yml eph-linux-arm64, cross-repo-tests php-consumers, launcher-integration, publish-composer.
+
+=== PREPARATION (done before the gate run; not gate steps, no check results)
+- Started nix-daemon as root so the unprivileged user can use the store. Created user 'gate' (useradd -m). No apt-get packages.
+- As root, from a neutral directory: /opt/gate/nixdev /home/user/codetracer-php-recorder --profile /root/devshell/profile -c ...
+  (35 s, all substituted from cache.nixos.org) to fetch and root the dev shell closure.
+- As gate: cloned the merge commit to /home/gate/codetracer-php-recorder and the sibling at the pin to
+  /home/gate/codetracer-trace-format-nim (public; git clone, no token).
+- As gate, environment probes: 'nix develop <repo> --no-write-lock-file -c true' WITHOUT overrides, from an empty directory
+  (3 s; the locked github: inputs resolve from the store by their narHash, which is what test-dev-shell relies on), and
+  'prek install-hooks' in a scratch clone (fetched both hook repositories and their Python environments into ~/.cache/prek).
+- Host tools the dev shell inherits because the flake does not provide them: python3 3.13.18
+  (/usr/local/bin/python3; runs the 'verify-package' recipe in S06 and the override script) and git 2.43.0 (/usr/bin/git).
+  On CI they come from the runner.
+- The base comparison used a separate clone at 834f69ff (/home/gate/base/codetracer-php-recorder), clean.
+
+=== END OF LOG (2026-12-12T08:52:23Z)
