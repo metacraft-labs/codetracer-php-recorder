@@ -82,8 +82,33 @@ jobs:
       - name: Lint
         run: dev-exec just lint
 
+      # Fails when a tests/test_*.php is wired into no recipe: the repo has
+      # no auto-discovering runner, so such a file would run nowhere.
+      - name: Check every test file is run
+        run: dev-exec just test-orphans
+
+      # The downstream lane's wiring (cross-repo-tests.yml and the codetracer
+      # pin in ci/downstream/repro.lock). Static, so before the build.
+      - name: Check the downstream lane's wiring
+        run: dev-exec just test-downstream-lane
+
+      # `composer validate` on composer.json, the metadata Packagist reads
+      # from a tagged revision (Repo-Requirements §2.5.3). Strict, so a
+      # missing `composer` is an error rather than a skip.
+      - name: Verify composer package metadata
+        env:
+          CT_VERIFY_STRICT: "1"
+        run: dev-exec just verify-composer
+
       - name: Test
         run: dev-exec just test
+
+      # `test-dev-shell` enters this flake's dev shell itself, from a scratch
+      # git repository and from this one, so it is not part of `just test`.
+      # It checks the flake, not the architecture, so one leg runs it.
+      - name: Dev shell writes nothing into other repositories
+        if: matrix.runner == 'eph-linux-x64'
+        run: dev-exec just test-dev-shell
 
       - name: Collect test artefacts on failure
         if: failure()

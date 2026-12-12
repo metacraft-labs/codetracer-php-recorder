@@ -133,6 +133,9 @@
               # the .unwrapped.dev output of the underlying php derivation.
               phpWithDev
               phpWithDev.unwrapped.dev
+              # `composer validate`, which `just verify-package composer`
+              # runs on composer.json (Repo-Requirements §2.5.3).
+              phpWithDev.packages.composer
 
               # Nim toolchain for building the sibling
               # codetracer-trace-format-nim artifacts the tests need:

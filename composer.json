@@ -1,0 +1,19 @@
+{
+  "name": "metacraft-labs/codetracer-php-recorder",
+  "description": "CodeTracer PHP recorder: a PHP extension that records execution into a CodeTracer .ct container, with the PHP request bootstrap and the source-instrumentation path.",
+  "type": "library",
+  "license": "Apache-2.0",
+  "homepage": "https://codetracer.com",
+  "version": "0.1.0",
+  "keywords": [
+    "codetracer",
+    "debugger",
+    "tracer",
+    "recorder",
+    "replay"
+  ],
+  "support": {
+    "issues": "https://github.com/metacraft-labs/codetracer-php-recorder/issues",
+    "source": "https://github.com/metacraft-labs/codetracer-php-recorder"
+  }
+}

@@ -527,6 +527,226 @@ function test_php_interning_shared_across_requests(): void
         $manyCounts['paths'], $manyCounts['functions'], $manyCounts['steps']);
 }
 
+// ===========================================================================
+// web_bootstrap_labels_spans_and_metadata_is_exact
+// ===========================================================================
+
+/**
+ * Serve the router script `$router` with `php -S`, the extension loaded and,
+ * when `$withBootstrap`, src/web_bootstrap.php as auto_prepend_file; send
+ * `$requests` ([method, path] pairs) one after the other, then stop the
+ * server with SIGINT as CtBuiltinServerSession does.  Returns [the single
+ * container or null, [[status, body], ...], the server's output].
+ */
+function ct_serve_router(string $dir, string $router, array $requests, array $env,
+                         bool $withBootstrap): array
+{
+    $port = ct_web_free_port();
+    $log = "$dir/server.log";
+    $prepend = $withBootstrap
+        ? ['-d', 'auto_prepend_file=' . ct_web_repo_root() . '/src/web_bootstrap.php']
+        : [];
+    $proc = proc_open(
+        [
+            'php',
+            '-d', 'extension=' . ct_web_extension_path(),
+            ...$prepend,
+            // As in production: with errors displayed, PHP keeps the 200 of
+            // a response that dies of a fatal error.
+            '-d', 'display_errors=0',
+            '-S', "127.0.0.1:$port",
+            $router,
+        ],
+        [0 => ['pipe', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']],
+        $pipes, ct_web_repo_root(),
+        ct_web_env($dir, ['CODETRACER_PROGRAM' => $router] + $env));
+    if (!is_resource($proc)) {
+        throw new RuntimeException('failed to spawn php -S');
+    }
+    fclose($pipes[0]);
+    $responses = [];
+    try {
+        ct_web_wait_for_port($port);
+        foreach ($requests as [$method, $path]) {
+            $responses[] = ct_web_http($port, $method, $path);
+        }
+    } finally {
+        proc_terminate($proc, SIGINT);
+        $deadline = microtime(true) + 20.0;
+        while (microtime(true) < $deadline && proc_get_status($proc)['running']) {
+            usleep(50_000);
+        }
+        proc_close($proc);
+    }
+    $containers = glob("$dir/worker_*/*.ct") ?: [];
+    return [count($containers) === 1 ? $containers[0] : null, $responses,
+        (string) @file_get_contents($log)];
+}
+
+function test_web_bootstrap_labels_spans_and_metadata_is_exact(): void
+{
+    echo "\n==> web_bootstrap_labels_spans_and_metadata_is_exact\n";
+
+    // README: the extension observes method, URL, status, duration, response
+    // size and remote address on its own; src/web_bootstrap.php adds the
+    // framework (CODETRACER_FRAMEWORK), the route (CODETRACER_ROUTE) and, for
+    // a fatal error, error.message; codetracer_span_annotate() adds whatever
+    // the application names.  Metadata ORDER is part of the wire contract, so
+    // each span's metadata is compared whole, in order.
+    $dir = ct_tempdir('bootstrap');
+    $router = __DIR__ . '/programs/web/bootstrap_app.php';
+    $schedule = [
+        ['GET',  '/',            200],
+        ['GET',  '/bad-request', 400],
+        ['GET',  '/slow',        200],
+        ['GET',  '/warning',     200],
+        ['POST', '/fatal',       500],
+    ];
+    [$container, $responses, $log] = ct_serve_router($dir, $router,
+        array_map(static fn(array $r): array => [$r[0], $r[1]], $schedule),
+        ['CODETRACER_FRAMEWORK' => 'bootstrap-test', 'CODETRACER_ROUTE' => '/route/{name}'],
+        true);
+    ct_check($container !== null, 'one container for the bootstrap server', $log);
+    if ($container === null) {
+        return;
+    }
+    $spans = ct_web_spans($container);
+    ct_eq(count($schedule), count($spans), 'one span per request');
+    if (count($spans) !== count($schedule)) {
+        return;
+    }
+
+    ct_eq('annotation accepted', $responses[0][1],
+        'codetracer_span_annotate() returns true inside a request span');
+
+    $fatalLine = 0;
+    foreach (file($router) as $n => $line) {
+        if (str_contains($line, 'CT-FATAL-LINE')) {
+            $fatalLine = $n + 1;
+        }
+    }
+
+    foreach ($spans as $i => $span) {
+        [$method, $path, $wantStatus] = $schedule[$i];
+        [$status, $body] = $responses[$i];
+        $context = "bootstrap span $i ($method $path)";
+        ct_eq($wantStatus, $status, "$context: served status");
+        ct_assert_span_shape($span, $context);
+        ct_eq($wantStatus >= 400 ? 2 : 1, $span['status'],
+            "$context: span status (2=error, 1=ok)");
+        // The duration and the wall-clock range are the same measurement.
+        $durationMs = intdiv($span['end_wall_ns'] - $span['start_wall_ns'], 1_000_000);
+        $want = [
+            ['http.method', $method],
+            ['http.url', $path],
+            ['http.status_code', (string) $wantStatus],
+            ['http.duration_ms', (string) $durationMs],
+            ['http.response_size', (string) strlen($body)],
+            ['http.remote_addr', '127.0.0.1'],
+            ['framework', 'bootstrap-test'],
+            ['app.note', $path],
+            ['http.route', '/route/{name}'],
+        ];
+        $metadata = $span['metadata'];
+        if ($path === '/fatal') {
+            // error.message is PHP's own fatal-error message plus where it
+            // happened; only the fatal request carries one, so the
+            // suppressed warning of /warning (not fatal) adds none.
+            $want[] = ['error.message', 'set'];
+            $message = (string) ($metadata[count($want) - 1][1] ?? '');
+            ct_check(str_starts_with($message,
+                'Uncaught Error: Call to undefined function ct_bootstrap_no_such_function()'),
+                "$context: error.message names the fatal error", $message);
+            ct_check(str_ends_with($message, " at $router:$fatalLine"),
+                "$context: error.message ends with the error's file:line", $message);
+            $metadata[count($want) - 1][1] = 'set';
+        }
+        ct_eq($want, $metadata, "$context: metadata, in order");
+    }
+    ct_check((int) ct_span_meta($spans[2], 'http.duration_ms') >= 20,
+        'the handler that sleeps 20 ms lasts at least 20 ms');
+}
+
+// ===========================================================================
+// request_that_runs_no_code_spans_its_start_step
+// ===========================================================================
+
+function test_request_that_runs_no_code_spans_its_start_step(): void
+{
+    echo "\n==> request_that_runs_no_code_spans_its_start_step\n";
+
+    // A request during which nothing is recorded -- here its router does not
+    // even compile, so no statement runs -- collapses to the step it started
+    // at, rather than ending one step before it.  The router is written at
+    // run time so that `just lint` never sees a file that does not parse.
+    $dir = ct_tempdir('nocode');
+    $router = "$dir/broken_router.php";
+    file_put_contents($router, "<?php\nthis is not PHP;\n");
+    [$container, $responses, $log] = ct_serve_router($dir, $router,
+        [['GET', '/'], ['GET', '/again']], [], false);
+    ct_check($container !== null, 'one container for the broken router', $log);
+    if ($container === null) {
+        return;
+    }
+    $spans = ct_web_spans($container);
+    ct_eq(2, count($spans), 'a span per request, even for one that runs no code');
+    foreach ($spans as $i => $span) {
+        ct_eq(500, $responses[$i][0] ?? null, "span $i: a parse error is served as a 500");
+        ct_eq($span['start_step'], $span['end_step'],
+            "span $i: the step range of a request that ran nothing is its start step");
+    }
+}
+
+// ===========================================================================
+// cli_recording_has_no_request_span
+// ===========================================================================
+
+function test_cli_recording_has_no_request_span(): void
+{
+    echo "\n==> cli_recording_has_no_request_span\n";
+
+    // A CLI run is recorded but is no HTTP request: it registers no span, so
+    // codetracer_span_annotate() has nothing to annotate and returns false.
+    // codetracer_trace_dir() names the directory being recorded into, and
+    // only CODETRACER_ENABLED=1 records at all.
+    $dir = ct_tempdir('cli');
+    $program = "$dir/cli.php";
+    file_put_contents($program,
+        '<?php echo json_encode([codetracer_span_annotate("k", "v"), codetracer_trace_dir()]);');
+    foreach (['1' => true, '0' => false] as $enabled => $records) {
+        $traceDir = "$dir/trace_$enabled";
+        $proc = proc_open(['php', '-d', 'extension=' . ct_web_extension_path(), $program],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes,
+            $dir, [
+                'CODETRACER_ENABLED' => (string) $enabled,
+                'CODETRACER_TRACE_DIR' => $traceDir,
+                'LD_LIBRARY_PATH' => ct_web_ld_library_path(),
+                'PATH' => getenv('PATH') ?: '/usr/bin:/bin',
+            ]);
+        fclose($pipes[0]);
+        $out = stream_get_contents($pipes[1]);
+        $err = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        ct_eq(0, proc_close($proc), "CODETRACER_ENABLED=$enabled: exit status ($err)");
+        ct_eq(json_encode([false, $records ? $traceDir : null]), $out,
+            "CODETRACER_ENABLED=$enabled: annotate refused, trace dir reported");
+        $containers = glob("$traceDir/*.ct") ?: [];
+        if (!$records) {
+            ct_eq([], $containers, 'CODETRACER_ENABLED=0 records nothing');
+            continue;
+        }
+        ct_eq(1, count($containers), 'a CLI run is recorded into one container');
+        if (count($containers) === 1) {
+            // A container that registers no span carries no span stream at
+            // all, which the reader reports as null rather than as [].
+            $json = codetracer_spans_json($containers[0]);
+            ct_eq([], $json === null ? [] : json_decode($json, true),
+                'a CLI recording has no spans');
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 if (!function_exists('codetracer_spans_json')) {
@@ -545,6 +765,9 @@ test_php_builtin_server_requests_land_in_one_container();
 test_php_fpm_multi_worker_requests_all_appear();
 test_php_fpm_default_control_timeout_still_writes_every_container();
 test_php_interning_shared_across_requests();
+test_web_bootstrap_labels_spans_and_metadata_is_exact();
+test_request_that_runs_no_code_spans_its_start_step();
+test_cli_recording_has_no_request_span();
 
 echo "\n" . str_repeat('=', 64) . "\n";
 echo "Tests: $ctTests, Passed: $ctPassed, Failed: $ctFailed\n";
