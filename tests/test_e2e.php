@@ -910,6 +910,125 @@ foreach (['generators' => [7, 0, 1, 1], 'exceptions' => [0, 5, 1, 1]] as $fixtur
     }
 }
 
+// =========================================================================
+// opcache/main.php — code OPcache compiled outside a recording request.
+// =========================================================================
+//
+// Steps come from the statement markers the compiler emits while a
+// recording request is active.  Two OPcache settings serve code compiled
+// outside one: `opcache.preload` (compiled at startup) and
+// `opcache.file_cache` (compiled by whichever process filled the cache).  A
+// recording process with either set refuses to record, naming the setting,
+// rather than write a trace that may lack the steps of that code: it exits 1
+// before the program runs, and writes nothing.
+//
+// The control records the same program with OPcache's shared-memory cache
+// on and neither setting, and gets a step for every statement, the
+// function's included.  Two more controls show the settings take effect in
+// this PHP: with recording off the function is preloaded and the program
+// runs, and a run without the recorder fills the file cache.
+// =========================================================================
+
+echo "\n==> opcache/main.php (opcache.preload / opcache.file_cache refusal)\n";
+
+/** The lines the recorder wrote to stderr, in order. */
+function ct_recorder_lines(string $stderr): array {
+    return array_values(array_filter(explode("\n", $stderr),
+        fn($line) => str_starts_with($line, 'codetracer: ')));
+}
+
+/** Every file under $dir, as sorted paths relative to it. */
+function ct_files_under(string $dir): array {
+    $files = [];
+    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator(
+                 $dir, FilesystemIterator::SKIP_DOTS)) as $file) {
+        $files[] = substr($file->getPathname(), strlen($dir) + 1);
+    }
+    sort($files);
+    return $files;
+}
+
+$opcacheProgram = $programs_dir . '/opcache/main.php';
+$opcacheLibrary = $programs_dir . '/opcache/preloaded.php';
+$opcacheOn = ['-d', 'opcache.enable_cli=1'];
+$preloadOn = [...$opcacheOn, '-d', 'opcache.preload=' . $opcacheLibrary];
+// PHP reports a refused request startup itself as well; on stderr, stdout
+// holds exactly what the program printed.
+$refusedRun = ['-d', 'display_errors=stderr'];
+$plainEnv = [
+    'LD_LIBRARY_PATH' => ct_ld_library_path(),
+    'PATH' => getenv('PATH') ?: '/usr/bin:/bin',
+    'HOME' => getenv('HOME') ?: '/tmp',
+];
+
+// Control: OPcache on, neither setting.
+$rec = ct_record($opcacheProgram, [], $opcacheOn);
+ct_assert_eq(0, $rec['status'], 'opcache control: php exit status');
+ct_assert_eq("required: preloaded_sum = 84\n", $rec['stdout'],
+    'opcache control: the program requires its library and runs');
+$proj = ct_project(ct_decode_events($rec['traceDir']));
+ct_assert_eq(
+    [
+        '<toplevel>:1',      // the entry step trace_writer_start emits
+        '<toplevel>:10',     // $preloaded = function_exists('preloaded_sum');
+        '<toplevel>:11',     // if (!$preloaded)
+        '<toplevel>:12',     // require __DIR__ . '/preloaded.php';
+        '<toplevel>:14',     // $result = preloaded_sum(10, 32);
+        'preloaded_sum:7',   // entry step, at the `function` line
+        'preloaded_sum:9',   // $sum = $a + $b;
+        'preloaded_sum:10',  // $doubled = $sum * 2;
+        'preloaded_sum:11',  // return $doubled;
+        '<toplevel>:15',     // echo ...
+    ],
+    ct_step_positions($proj),
+    'opcache control: one step per executed statement, the function\'s included');
+
+// opcache.preload.  Control: with recording off, this PHP preloads the
+// function and the loaded recorder lets the program run.
+ct_assert_eq([0, "preloaded: preloaded_sum = 84\n", ''],
+    ct_boundary_run(['php', '-d', 'extension=' . ct_extension_path(), ...$preloadOn,
+                     $opcacheProgram], $plainEnv + ['CODETRACER_ENABLED' => '0']),
+    'opcache.preload control: recording off, the function is preloaded');
+// Recording: refused.  Also with the program named up front, where the
+// recorder would otherwise open its writer at module startup.
+$preloadRefusal = 'codetracer: refusing to record: opcache.preload is set ("'
+    . $opcacheLibrary . '"): OPcache compiles what it preloads at startup, '
+    . 'outside a recording request, so its statements could run without steps. '
+    . 'Unset opcache.preload (e.g. -d opcache.preload=) to record.';
+foreach (['' => [], ', program named up front' => ['CODETRACER_PROGRAM' => 'opcache_main']]
+         as $variant => $environment) {
+    $rec = ct_record($opcacheProgram, [], [...$preloadOn, ...$refusedRun], $environment);
+    ct_assert_eq(1, $rec['status'], "opcache.preload$variant: recording refused, exit status 1");
+    ct_assert_eq([$preloadRefusal], ct_recorder_lines($rec['stderr']),
+        "opcache.preload$variant: the refusal names the setting");
+    ct_assert_eq('', $rec['stdout'], "opcache.preload$variant: the program does not run");
+    ct_assert_eq([], ct_files_under($rec['traceDir']), "opcache.preload$variant: nothing is written");
+}
+
+// opcache.file_cache.  Control: a run without the recorder fills the cache
+// with both files.
+$fileCache = sys_get_temp_dir() . '/ct_php_opcache_' . bin2hex(random_bytes(6));
+mkdir($fileCache, 0700, true);
+$fileCacheOn = [...$opcacheOn, '-d', 'opcache.file_cache=' . $fileCache];
+ct_assert_eq([0, "required: preloaded_sum = 84\n", ''],
+    ct_boundary_run(['php', ...$fileCacheOn, $opcacheProgram], $plainEnv),
+    'opcache.file_cache control: a run without the recorder');
+ct_assert_eq(
+    [ltrim($opcacheProgram, '/') . '.bin', ltrim($opcacheLibrary, '/') . '.bin'],
+    array_map(fn($f) => preg_replace('#^[0-9a-f]{32}/#', '', $f), ct_files_under($fileCache)),
+    'opcache.file_cache control: the run compiles both files into the cache');
+// Recording: refused.
+$fileCacheRefusal = 'codetracer: refusing to record: opcache.file_cache is set ("'
+    . $fileCache . '"): OPcache serves code compiled by whichever process filled it, '
+    . 'outside a recording request, so its statements could run without steps. '
+    . 'Unset opcache.file_cache (e.g. -d opcache.file_cache=) to record.';
+$rec = ct_record($opcacheProgram, [], [...$fileCacheOn, ...$refusedRun]);
+ct_assert_eq(1, $rec['status'], 'opcache.file_cache: recording refused, exit status 1');
+ct_assert_eq([$fileCacheRefusal], ct_recorder_lines($rec['stderr']),
+    'opcache.file_cache: the refusal names the setting');
+ct_assert_eq('', $rec['stdout'], 'opcache.file_cache: the program does not run');
+ct_assert_eq([], ct_files_under($rec['traceDir']), 'opcache.file_cache: nothing is written');
+
 // ---------------------------------------------------------------------------
 // Exercise the real projection with deliberately invalid discriminants.
 // This pure-schema negative control mocks no recorder or PHP runtime.
