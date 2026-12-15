@@ -41,6 +41,17 @@ pattern and an application error message.
   (`plain`, `laravel`, ...), read by `web_bootstrap.php`.
 - `CODETRACER_ROUTE` — the matched route pattern, if the application knows it.
 
+### OPcache
+
+Steps come from statement markers the compiler emits while a recording
+request is active. OPcache's shared-memory cache is fine: in a recording
+process it holds only code compiled that way. `opcache.preload` and
+`opcache.file_cache` serve code compiled elsewhere (at startup, or by
+whichever process filled the cache), so with recording enabled and either one
+set the extension refuses to record. It names the setting on stderr, and PHP
+exits with status 1 before the program runs, writing no container. Unset the
+setting (`-d opcache.preload=`, `-d opcache.file_cache=`) to record.
+
 ### Annotating from application code
 
 ```php

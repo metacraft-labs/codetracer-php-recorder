@@ -96,7 +96,15 @@ jobs:
           nix shell nixpkgs#php nixpkgs#phpPackages.composer -c bash -c '
             set -euo pipefail
             composer install --no-progress --no-interaction
-            out=$(./vendor/bin/ct --version)
-            echo "$out"
-            echo "$out" | grep -qE "^ct [0-9]+\.[0-9]+"
+            # One check: `ct --version` runs and prints `ct <major>.<minor>`.
+            # The counter line is what the CI test audit reads to tell this
+            # job from one that ran nothing, so it reports the real outcome:
+            # failed=1, and a non-zero exit, when the check does not pass.
+            if out=$(./vendor/bin/ct --version) && echo "$out" &&
+              echo "$out" | grep -qE "^ct [0-9]+\.[0-9]+"; then
+              echo "TEST-COUNTS: executed=1 passed=1 failed=0 skipped=0"
+            else
+              echo "TEST-COUNTS: executed=1 passed=0 failed=1 skipped=0"
+              exit 1
+            fi
           '
