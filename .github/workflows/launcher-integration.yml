@@ -25,6 +25,7 @@ concurrency:
 
 jobs:
   composer-bundling:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Self-hosted per ci-workflow-standards.md (no GitHub-hosted runners).
     # Toolchains come from nixpkgs on the runner instead of apt / marketplace
     # setup-* actions: the launcher's build.sh cross-compiles with `zig cc`,

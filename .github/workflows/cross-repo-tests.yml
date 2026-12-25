@@ -66,6 +66,7 @@ concurrency:
 
 jobs:
   resolve:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Resolve the codetracer revision
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
@@ -84,6 +85,7 @@ jobs:
         run: bash scripts/codetracer-downstream-revision.sh "${INPUT_REV}" >>"${GITHUB_OUTPUT}"
 
   php-consumers:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: codetracer PHP consumers
     needs: resolve
     uses: metacraft-labs/codetracer/.github/workflows/php-recorder-downstream.yml@dev
