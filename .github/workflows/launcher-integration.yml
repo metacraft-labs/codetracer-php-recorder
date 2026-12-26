@@ -35,17 +35,20 @@ jobs:
     steps:
       - name: Generate CI token
         id: app-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          # The one private repository this job reads.
+          repositories: codetracer-launcher
+          permission-contents: read
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: codetracer-php-recorder
 
-      - uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+      - uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev on 2026-12-25
         with:
           repo: metacraft-labs/codetracer-launcher
           ref: dev
@@ -56,7 +59,7 @@ jobs:
       # whose job PATH carries no `nix` until it is provisioned ("nix: command
       # not found" on every leg that landed there). The shared setup-nix
       # action makes the `nix shell` below work on every runner class.
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev on 2026-12-26
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
