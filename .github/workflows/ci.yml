@@ -4,11 +4,13 @@ name: CI
 # See:
 #   https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/ci-shared-dev-env.md
 #
-# All jobs run on Metacraft Labs self-hosted runner classes per
-# ci-workflow-standards.md § "All CI jobs run on ... self-hosted runner
-# classes; GitHub-hosted runners are not permitted".
+# The Linux x64 leg runs on Metacraft Labs self-hosted runners. The Linux
+# arm64 leg runs on a GitHub-hosted runner chosen by the devops-modules
+# runner choice (the self-hosted arm64 labels are its fallback), in a job of
+# its own that names no secret: a hosted runner receives every secret its
+# job names.
 #
-# Coverage matrix is narrowed to Linux (eph-linux-x64, eph-linux-arm64): the
+# Coverage is narrowed to Linux (eph-linux-x64, eph-linux-arm64): the
 # recorder is a PHP C extension that links a Linux `.so` (libcodetracer_
 # trace_writer.so) — macOS/Windows extension packaging is not yet supported.
 # Widen the matrix once those targets land.
@@ -28,13 +30,23 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  choose-linux-arm64:
+    # Public repository: free GitHub-hosted runners unless CI_RUNNER_MODE says
+    # otherwise, with the self-hosted capability labels as the fallback.
+    permissions: {}
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   lint-and-test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Lint and test (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
-        runner: [eph-linux-x64, eph-linux-arm64]
+        # The Linux arm64 leg is the job lint-and-test-linux-arm64 below.
+        runner: [eph-linux-x64]
     runs-on: ${{ matrix.runner == 'eph-linux-x64' && fromJSON('["self-hosted","linux","x64","ephemeral","incus"]') || matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -135,3 +147,77 @@ jobs:
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
           access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+
+  # The Linux arm64 leg of lint-and-test, as a job of its own so that it names
+  # no secret: it may run on a GitHub-hosted runner. It keeps the leg's check
+  # name and its steps, except what needs a credential: no App token (the
+  # sibling codetracer-trace-format-nim and every flake input are public, so
+  # setup-dev-env is the tokenless pin), no Attic upload token, and no S3
+  # mirror of the failure logs (the upload-artifact copy stays). The dev-shell
+  # check ran on the x64 leg only, and still does.
+  lint-and-test-linux-arm64:
+    name: Lint and test (eph-linux-arm64)
+    needs: choose-linux-arm64
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup dev env
+        # setup-dev-env clones the siblings listed in .github/sibling-repos
+        # (codetracer-trace-format-nim) at the workspace-lock-pinned revision,
+        # then materialises the nix env. The flake's shellHook then points
+        # TRACE_FORMAT_NIM_DIR at ../codetracer-trace-format-nim.
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
+        with:
+          env-flavor: nix
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+
+      - name: Build Nim trace-format sibling artifacts
+        # See the same step in lint-and-test.
+        run: |
+          dev-exec bash -c '
+            set -euo pipefail
+            cd "${GITHUB_WORKSPACE}/../codetracer-trace-format-nim"
+            nimble install -y stew results
+            nimble buildSharedLib
+            nimble buildCtPrint
+          '
+
+      - name: Lint
+        run: dev-exec just lint
+
+      - name: Check every test file is run
+        run: dev-exec just test-orphans
+
+      - name: Check the downstream lane's wiring
+        run: dev-exec just test-downstream-lane
+
+      - name: Verify composer package metadata
+        env:
+          CT_VERIFY_STRICT: "1"
+        run: dev-exec just verify-composer
+
+      - name: Test
+        run: dev-exec just test
+
+      - name: Collect test artefacts on failure
+        if: failure()
+        run: |
+          mkdir -p ci-artifacts
+          # Built extension + any build logs.
+          cp -r ext ci-artifacts/ext 2>/dev/null || true
+          # Trace bundles the e2e/extension tests emit (see Justfile).
+          cp -r /tmp/codetracer_test_traces ci-artifacts/traces 2>/dev/null || true
+
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-logs-eph-linux-arm64
+          path: ci-artifacts/
+          retention-days: 1
+          if-no-files-found: ignore
