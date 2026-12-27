@@ -171,7 +171,7 @@ jobs:
         # (codetracer-trace-format-nim) at the workspace-lock-pinned revision,
         # then materialises the nix env. The flake's shellHook then points
         # TRACE_FORMAT_NIM_DIR at ../codetracer-trace-format-nim.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           env-flavor: nix
           substituters: ${{ vars.SUBSTITUTERS }}
