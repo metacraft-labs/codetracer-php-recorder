@@ -151,6 +151,18 @@ mklock() { printf 'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\ndeps = 
 resolve_fixture() { REPRO_DOWNSTREAM_LOCK="$tmp/lock" bash "$RESOLVER" "" 2>/dev/null; }
 mklock "$(entry codetracer-trace-format "$sha"), $(entry codetracer "$sha")"
 if [ "$(resolve_fixture)" = "rev=$sha" ]; then ok "POSITIVE CONTROL: a fixture lock pinning codetracer resolves"; else fail "a fixture lock pinning codetracer resolves"; fi
+# The layout `repro lock update` writes: `deps = [`, one entry per line, `]`.
+mklock_lines() { printf 'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\ndeps = [\n  %s\n  %s\n]\n%s' "$1" "$2" "${3:-}" >"$tmp/lock"; }
+mklock_lines "$(entry codetracer-trace-format "$sha")" "$(entry codetracer "$sha")"
+if [ "$(resolve_fixture)" = "rev=$sha" ]; then ok "a lock with one deps entry per line resolves"; else fail "a lock with one deps entry per line resolves"; fi
+mklock_lines "$(entry codetracer-trace-format "$sha")" "$(entry nim-stew "$sha")" "other = [$(entry codetracer "$sha")]"
+if resolve_fixture >/dev/null; then fail "an entry after the deps array's closing ] is not read"; else ok "an entry after the deps array's closing ] is not read"; fi
+mklock_lines "# $(entry codetracer 0000000000000000000000000000000000000000)" "$(entry codetracer "$sha")"
+if [ "$(resolve_fixture)" = "rev=$sha" ]; then ok "a commented-out entry in the deps array is not read"; else fail "a commented-out entry in the deps array is not read"; fi
+mklock_lines "$(entry codetracer "$sha")," "$(entry codetracer 0000000000000000000000000000000000000000),"
+if resolve_fixture >/dev/null; then fail "a lock that pins codetracer twice is refused"; else ok "a lock that pins codetracer twice is refused"; fi
+printf 'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\ndeps = [\n  %s,\n' "$(entry codetracer "$sha")" >"$tmp/lock"
+if resolve_fixture >/dev/null; then fail "a deps array that is never closed is refused"; else ok "a deps array that is never closed is refused"; fi
 mklock "$(entry codetracer dev)"
 if resolve_fixture >/dev/null; then fail "a lock pinning codetracer at a branch is refused"; else ok "a lock pinning codetracer at a branch is refused"; fi
 mklock "$(entry codetracer-trace-format "$sha")"

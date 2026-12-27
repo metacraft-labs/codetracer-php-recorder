@@ -34,12 +34,33 @@ fi
 
 [ -f "$lock" ] || err "$lock does not exist; it is what pins the codetracer revision this lane tests against (see ci/downstream/repro.nim)"
 rev=""
-# One `deps` entry per `{ ... }`; take the one named exactly "codetracer".
+# The `deps` array is either one line (`deps = [{ ... }, { ... }]`) or, as
+# `repro lock update` writes it, `deps = [` followed by one entry per line and
+# a closing `]` line. Read the first `deps` array of the `[lock]` table to its
+# closing `]` in both layouts, without carriage returns and without `#` comment
+# lines, and refuse one that is never closed.
+deps="$(awk '
+	{ sub(/\r$/, "") }
+	!open && /^\[[^]]*\][[:space:]]*$/ { table = $0; next }
+	!open && table == "[lock]" && /^deps[[:space:]]*=[[:space:]]*\[/ {
+		open = 1
+		if ($0 ~ /\][[:space:]]*(#.*)?$/) { print; closed = 1; exit }
+		next
+	}
+	open && /^[[:space:]]*#/ { next }
+	open && /^[[:space:]]*\][[:space:]]*(#.*)?$/ { closed = 1; exit }
+	open { print }
+	END { exit closed ? 0 : 1 }
+' "$lock")" || err "$lock has no closed deps array; refresh it with 'repro lock refresh .' in ci/downstream"
+# One entry per `{ ... }`; take the one named exactly "codetracer".
+found=0
 while IFS= read -r entry; do
 	if [[ "$entry" =~ name\ =\ \"codetracer\" ]]; then
+		found=$((found + 1))
 		[[ "$entry" =~ revision\ =\ \"([^\"]*)\" ]] && rev="${BASH_REMATCH[1]}"
 	fi
-done < <(grep '^deps' "$lock" | tr '{' '\n')
+done < <(printf '%s\n' "$deps" | tr '{' '\n')
+[ "$found" -le 1 ] || err "$lock pins codetracer $found times; it must pin it once"
 [ -n "$rev" ] || err "$lock pins no codetracer revision; refresh it with 'repro lock refresh .' in ci/downstream"
 [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || err "$lock pins codetracer at '$rev', which is not a 40-hex revision"
 echo "codetracer revision: $rev (from $lock)" >&2
