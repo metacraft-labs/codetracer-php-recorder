@@ -32,8 +32,8 @@
 #   ci/downstream/repro.nim). `tests/test_downstream_lane.sh` holds this file
 #   and the lock to all of the above.
 #
-# The `@dev` below is the reusable workflow's revision, not the codetracer
-# that is tested: that one is the pin.
+# The commit in `uses:` below is the reusable workflow's revision. The
+# codetracer that is tested is the pin. Move both together.
 # =============================================================================
 
 name: cross-repo-tests
@@ -88,7 +88,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: codetracer PHP consumers
     needs: resolve
-    uses: metacraft-labs/codetracer/.github/workflows/php-recorder-downstream.yml@dev
+    uses: metacraft-labs/codetracer/.github/workflows/php-recorder-downstream.yml@b4cc0d085c22c79c25bc7ade4ecac553ec17c537 # agents
     with:
       codetracer-revision: ${{ needs.resolve.outputs.rev }}
     # `inherit`: the CI Token Provider App ID is a repository SECRET here and a
