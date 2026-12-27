@@ -32,8 +32,8 @@
 #   ci/downstream/repro.nim). `tests/test_downstream_lane.sh` holds this file
 #   and the lock to all of the above.
 #
-# The `@dev` below is the reusable workflow's revision, not the codetracer
-# that is tested: that one is the pin.
+# The commit in `uses:` below is the reusable workflow's revision. The
+# codetracer that is tested is the pin. Move both together.
 # =============================================================================
 
 name: cross-repo-tests
@@ -66,13 +66,14 @@ concurrency:
 
 jobs:
   resolve:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Resolve the codetracer revision
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
     outputs:
       rev: ${{ steps.rev.outputs.rev }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
 
@@ -84,9 +85,10 @@ jobs:
         run: bash scripts/codetracer-downstream-revision.sh "${INPUT_REV}" >>"${GITHUB_OUTPUT}"
 
   php-consumers:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: codetracer PHP consumers
     needs: resolve
-    uses: metacraft-labs/codetracer/.github/workflows/php-recorder-downstream.yml@dev
+    uses: metacraft-labs/codetracer/.github/workflows/php-recorder-downstream.yml@6e7bbf605da3101f9afcd2385af9ffface725b22 # agents
     with:
       codetracer-revision: ${{ needs.resolve.outputs.rev }}
     # `inherit`: the CI Token Provider App ID is a repository SECRET here and a
