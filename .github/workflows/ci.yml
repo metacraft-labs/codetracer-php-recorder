@@ -34,6 +34,7 @@ jobs:
     # Public repository: free GitHub-hosted runners unless CI_RUNNER_MODE says
     # otherwise, with the self-hosted capability labels as the fallback.
     permissions: {}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: ubuntu-24.04-arm
