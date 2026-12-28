@@ -626,6 +626,11 @@ function run_plain_and_instrumented(CodeTracerInstrumenter $instrumenter, array 
     return [$plainRc, $plainOut, $instRc, $instOut, $events, $instMain];
 }
 
+/** Drop the plain/ vs inst/ directory so notices that name the file still compare. */
+function normalize_run_output(string $out): string {
+    return preg_replace('#[\\\\/](?:plain|inst)[\\\\/]#', '/', $out) ?? $out;
+}
+
 echo "\ntest_same_behaviour_and_steps_for_every_statement:\n";
 // Each program is run plain and instrumented.  Output and status must match,
 // and the recorded step lines must be the statement-starting lines listed.
@@ -708,6 +713,8 @@ foreach ($sameBehaviour as $name => $case) {
     [$plainRc, $plainOut, $instRc, $instOut, $events, $instMain] = run_plain_and_instrumented(
         $instrumenter, $case['files'], $flags
     );
+    $plainOut = normalize_run_output($plainOut);
+    $instOut = normalize_run_output($instOut);
     assert_same($plainRc, $instRc, "$name: instrumented status matches plain ($plainOut / $instOut)");
     assert_same($plainOut, $instOut, "$name: instrumented output matches plain");
     assert_true($plainRc === 0, "$name: plain program succeeded ($plainOut)");
@@ -821,6 +828,8 @@ foreach ($nestedPrograms as $name => $source) {
     [$plainRc, $plainOut, $instRc, $instOut, $events, $instMain] = run_plain_and_instrumented(
         $instrumenter, ['main.php' => $source]
     );
+    $plainOut = normalize_run_output($plainOut);
+    $instOut = normalize_run_output($instOut);
     assert_same($plainRc, $instRc, "$name: instrumented status matches plain ($plainOut / $instOut)");
     assert_same($plainOut, $instOut, "$name: instrumented output matches plain");
     assert_true($plainRc === 0, "$name: plain program succeeded ($plainOut)");

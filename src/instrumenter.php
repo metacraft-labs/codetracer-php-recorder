@@ -46,8 +46,18 @@ class CodeTracerInstrumenter {
      *  - An arrow function `fn(...) => EXPR` becomes
      *    `fn(...) => __ct_arrow_enter(...) ? __ct_return_value(EXPR) : null`
      *    (or `__ct_arrow_return_ref(__ct_arrow_enter(...), EXPR)` when it
-     *    returns by reference), so `$this`, nested arrows and argument lists
-     *    keep working.
+     *    returns a variable by reference).  A by-reference arrow whose body
+     *    is not a variable is left as written, so PHP's notice is unchanged.
+     *
+     * Nesting is tracked with one stack of contexts (block, class body,
+     * trait adaptation, match, array, argument list, interpolated string,
+     * switch, arrow body).  Each context keeps its own pending keywords,
+     * ternary depth and case-label state, so a `default` in a match cannot
+     * change how a later `:` is read, and a closure inside an array still
+     * records steps in its body.
+     *
+     * A step is inserted only where a statement certainly begins.  A missing
+     * step is preferred to a broken program.
      *
      * Every insertion goes into an existing line and no line break is added or
      * removed, so the instrumented code keeps the source's line numbers:
@@ -57,61 +67,20 @@ class CodeTracerInstrumenter {
      * Not covered: a frame left by an exception records no `return`, and a
      * `return` inside `finally` that overrides one already executed in the
      * `try` records a second one.
-     *
-     * Brace depth counts the `{` of `{$var}` / `${...}` string interpolation,
-     * which the tokenizer reports as T_CURLY_OPEN / T_DOLLAR_OPEN_CURLY_BRACES
-     * while reporting the matching `}` as a plain character.
      */
     public function instrumentSource(string $source, string $filename = '<inline>'): string {
         $tokens = token_get_all($source);
         $count = count($tokens);
         $output = '';
-        $braceDepth = 0;
-        $parenDepth = 0;
-        $bracketDepth = 0;
         $lastLine = 0;
         $needsStep = false;
-        // A `function` keyword was seen and its body `{` is still to come.
-        $pendingFunction = null;   // ['byRef' => bool, 'parenDepth' => int] or null
-        // A `fn` keyword was seen and its `=>` is still to come.
-        $pendingArrow = null;
-        $inFunctionParams = false;
-        // Open function bodies, innermost last: ['depth' => brace depth inside
-        // the body, 'byRef' => bool].
-        $functionStack = [];
-        // Open arrow-function expressions, innermost last:
-        // ['paren' => int, 'bracket' => int, 'brace' => int, 'byRef' => bool].
-        $arrowStack = [];
-        // Open `return` statements awaiting their terminating `;`, innermost
-        // last: ['brace' => int, 'paren' => int, 'close' => string].
-        $returnStack = [];
-        // The kind of every open brace, innermost last: 'code' (a block, a
-        // function, class or closure body), 'class' (class/interface/trait/enum
-        // member list), 'match' (the arm list of a `match`) or 'interp'
-        // (string interpolation).  Only a 'code' brace is followed by a
-        // statement.  `$prevBraceKind` is the kind of the brace `$prev` is,
-        // when it is one.
-        $braceKinds = [];
-        $prevBraceKind = null;
-        // Paren depths of `match` keywords whose arm list `{` is still to come.
-        $pendingMatch = [];
-        // `{` of a class-like declaration is still to come.
-        $pendingClassLike = false;
-        // `case` / `default` / alternative-syntax header / label whose `:`
-        // is still to come, and whether the last `:` begins a statement list.
-        $pendingCaseColon = false;
-        $pendingAltColon = false;
-        $colonStartsStatement = false;
-        $ternaryDepth = 0;
-        // Paren depth of the innermost `if (` / `for (` / ... whose `)` may
-        // be followed by `:`.
-        $altParenStack = [];
-
-        // The last significant (non-whitespace, non-comment) source token
-        // before the current one, and the delimiter of the string literal
-        // being scanned (`"`, `` ` `` or 'heredoc'), if any.
         $prev = null;
-        $inString = null;
+        $prevClosedKind = null;
+
+        $stack = [$this->newContext('block')];
+        // Open `return` statements awaiting their terminating `;`, innermost
+        // last: ['depth' => stack depth, 'close' => 'call'|'block'].
+        $returnStack = [];
 
         for ($i = 0; $i < $count; $i++) {
             $token = $tokens[$i];
@@ -119,45 +88,62 @@ class CodeTracerInstrumenter {
                 && in_array($tokens[$i - 1][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true))) {
                 $prev = $tokens[$i - 1];
             }
+
+            $top = count($stack) - 1;
+            $kind = $stack[$top]['kind'];
+
+            // String / heredoc delimiters open and close an interpolated-
+            // string context.  The closer is still inside the string, so a
+            // step must not be inserted in front of it.
+            $openedOrClosedString = false;
             if (is_array($token) && $token[0] === T_START_HEREDOC) {
-                $inString = 'heredoc';
+                $stack[] = $this->newContext('interp');
+                $openedOrClosedString = true;
             } elseif (is_array($token) && $token[0] === T_END_HEREDOC) {
-                $inString = null;
+                if ($kind === 'interp') array_pop($stack);
+                $openedOrClosedString = true;
             } elseif ($token === '"' || $token === '`') {
-                $inString = $inString === null ? $token : ($inString === $token ? null : $inString);
+                if ($kind === 'interp' && ($stack[$top]['delim'] ?? null) === $token) {
+                    array_pop($stack);
+                    $openedOrClosedString = true;
+                } elseif ($kind !== 'interp') {
+                    $ctx = $this->newContext('interp');
+                    $ctx['delim'] = $token;
+                    $stack[] = $ctx;
+                    $openedOrClosedString = true;
+                }
             }
+
+            $top = count($stack) - 1;
+            $kind = $stack[$top]['kind'];
 
             if (is_array($token) && $token[2] > 0 && $token[2] !== $lastLine) {
                 $lastLine = $token[2];
                 $needsStep = true;
             }
-            // A newline is reported on the line it leaves, so a statement
-            // that begins with a character token (`(`, `[`, `"`) would
-            // otherwise keep the previous line and miss its step.
             if (is_array($token) && $token[0] === T_WHITESPACE && str_contains($token[1], "\n")) {
                 $lastLine = $token[2] + substr_count($token[1], "\n");
                 $needsStep = true;
             }
 
-            // Close arrow-function wrappers before a terminator that ends the
-            // expression, innermost first.
-            if ($arrowStack !== [] && $this->arrowTerminator($token)) {
-                while ($arrowStack !== [] && $this->arrowEndsAt(end($arrowStack), $parenDepth, $bracketDepth, $braceDepth)) {
-                    $open = array_pop($arrowStack);
-                    $output .= $open['byRef'] ? ')' : ') : null';
+            // Close arrow wrappers before a terminator that ends the
+            // expression, innermost first.  Closing delimiters are handled
+            // after they pop the construct they belong to.
+            if ($kind === 'arrow' && $this->arrowEndsBefore($token, $stack[$top])) {
+                $output .= $this->closeArrow($stack);
+                $top = count($stack) - 1;
+                $kind = $stack[$top]['kind'];
+                while ($kind === 'arrow' && $this->arrowEndsBefore($token, $stack[$top])) {
+                    $output .= $this->closeArrow($stack);
+                    $top = count($stack) - 1;
+                    $kind = $stack[$top]['kind'];
                 }
             }
 
-            // Insert a step event before a statement that begins a new
-            // line.  A statement begins only after `;`, `{`, `}`, `: ` of a
-            // label / case / alternative-syntax header, or the open tag,
-            // outside parentheses and strings; a line break anywhere else
-            // (inside an expression, after `static`, before `else`, in the
-            // brace-less body of an `if`) is not a place where a call can
-            // be inserted.
-            if ($needsStep && $parenDepth === 0 && $bracketDepth === 0 && !$inFunctionParams && $inString === null
-                && $this->isStatementStart($token, $tokens, $i, $ternaryDepth)
-                && $this->startsStatement($prev, $prevBraceKind, $braceKinds, $colonStartsStatement)
+            if ($needsStep && !$openedOrClosedString
+                && $this->contextAllowsStep($stack[$top])
+                && $this->isStatementStart($token, $tokens, $i, $stack[$top]['ternary'])
+                && $this->startsStatement($prev, $prevClosedKind, $stack[$top])
                 && !(is_array($token) && $token[0] === T_WHILE && $this->isDoWhileTail($tokens, $i))) {
                 $output .= "__ct_step(__FILE__, $lastLine); ";
                 $needsStep = false;
@@ -165,215 +151,425 @@ class CodeTracerInstrumenter {
 
             if (is_array($token)) {
                 [$id, $text, $line] = $token;
+                $top = count($stack) - 1;
 
                 if ($id === T_MATCH) {
-                    $pendingMatch[] = $parenDepth;
+                    $stack[$top]['pendingMatch'] = true;
                 }
-
                 if (in_array($id, [T_IF, T_ELSEIF, T_FOR, T_FOREACH, T_WHILE, T_SWITCH, T_DECLARE], true)) {
-                    $altParenStack[] = $parenDepth;
+                    $stack[$top]['pendingAlt'] = true;
+                    if ($id === T_SWITCH) $stack[$top]['pendingSwitch'] = true;
                 }
-
-                if ($id === T_CASE || $id === T_DEFAULT) {
-                    $pendingCaseColon = true;
+                if ($id === T_CASE || ($id === T_DEFAULT && $stack[$top]['kind'] === 'switch')) {
+                    $stack[$top]['inCaseLabel'] = true;
                 }
-
+                if ($id === T_DEFAULT && $stack[$top]['kind'] !== 'match' && $stack[$top]['kind'] !== 'switch') {
+                    // `default:` of an alternative switch lives in a block.
+                    $stack[$top]['inCaseLabel'] = true;
+                }
                 if (in_array($id, [T_CLASS, T_INTERFACE, T_TRAIT], true)
                     || (defined('T_ENUM') && $id === T_ENUM)) {
                     if (!($id === T_CLASS && is_array($prev) && $prev[0] === T_DOUBLE_COLON)) {
-                        $pendingClassLike = true;
+                        $stack[$top]['pendingClass'] = true;
+                    }
+                }
+                if ($id === T_USE && in_array($stack[$top]['kind'], ['class', 'block'], true)) {
+                    $next = $this->nextSignificant($tokens, $i);
+                    // `function () use ($x)` is a closure capture list, not a
+                    // trait adaptation.
+                    if ($next === null || $tokens[$next] !== '(') {
+                        $stack[$top]['pendingTraitUse'] = true;
                     }
                 }
 
                 // `use function Foo\bar;` imports a name; it opens no body.
                 if ($id === T_FUNCTION && !(is_array($prev) && $prev[0] === T_USE)) {
                     $next = $this->nextSignificant($tokens, $i);
-                    $pendingFunction = [
+                    $stack[$top]['pendingFunction'] = [
                         'byRef' => $next !== null && $this->isAmpersand($tokens[$next]),
-                        'parenDepth' => $parenDepth,
                     ];
-                    $inFunctionParams = true;
+                    $stack[$top]['inParams'] = true;
                     $output .= $text;
+                    $prevClosedKind = null;
                     continue;
                 }
 
                 if ($id === T_FN) {
                     $next = $this->nextSignificant($tokens, $i);
-                    $pendingArrow = [
+                    $stack[$top]['pendingArrow'] = [
                         'byRef' => $next !== null && $this->isAmpersand($tokens[$next]),
-                        'parenDepth' => $parenDepth,
                     ];
-                    $inFunctionParams = true;
+                    $stack[$top]['inParams'] = true;
                     $output .= $text;
+                    $prevClosedKind = null;
                     continue;
                 }
 
                 if ($id === T_CURLY_OPEN || $id === T_DOLLAR_OPEN_CURLY_BRACES) {
-                    $braceDepth++;
-                    $braceKinds[] = $prevBraceKind = 'interp';
+                    $stack[] = $this->newContext('interp_expr');
                     $output .= $text;
+                    $prevClosedKind = null;
                     continue;
                 }
 
-                if ($id === T_RETURN && $functionStack !== []) {
-                    $frame = end($functionStack);
+                if ($id === T_RETURN && $this->insideFunctionBody($stack)) {
+                    $frame = $this->innermostFunction($stack);
                     $next = $this->nextSignificant($tokens, $i);
                     $bare = $next === null || $tokens[$next] === ';'
                         || (is_array($tokens[$next]) && $tokens[$next][0] === T_CLOSE_TAG);
                     if ($bare || $frame['byRef']) {
                         $output .= '{ __ct_return(); return';
-                        $returnStack[] = ['brace' => $braceDepth, 'paren' => $parenDepth, 'close' => 'block'];
+                        $returnStack[] = ['depth' => count($stack), 'close' => 'block'];
                     } else {
                         $output .= 'return __ct_return_value(';
-                        $returnStack[] = ['brace' => $braceDepth, 'paren' => $parenDepth, 'close' => 'call'];
+                        $returnStack[] = ['depth' => count($stack), 'close' => 'call'];
                     }
+                    $prevClosedKind = null;
                     continue;
                 }
 
-                if ($id === T_CLOSE_TAG && $this->endsReturn($returnStack, $braceDepth, $parenDepth)) {
+                if ($id === T_CLOSE_TAG && $this->endsReturn($returnStack, count($stack))) {
                     $open = array_pop($returnStack);
                     $output .= $open['close'] === 'call' ? ');' : '; }';
                 }
 
-                if ($id === T_DOUBLE_ARROW && $pendingArrow !== null && !$inFunctionParams) {
-                    $output .= $text;
-                    if ($pendingArrow['byRef']) {
-                        $output .= ' __ct_arrow_return_ref(__ct_arrow_enter(__FUNCTION__, __FILE__, __LINE__), ';
-                    } else {
-                        $output .= ' __ct_arrow_enter(__FUNCTION__, __FILE__, __LINE__) ? __ct_return_value(';
+                if ($id === T_DOUBLE_ARROW) {
+                    $arrowCtx = $this->pendingArrowContext($stack);
+                    if ($arrowCtx === null && $stack[count($stack) - 1]['kind'] === 'arrow') {
+                        $output .= $this->closeArrow($stack);
                     }
-                    $arrowStack[] = [
-                        'paren' => $parenDepth,
-                        'bracket' => $bracketDepth,
-                        'brace' => $braceDepth,
-                        'byRef' => $pendingArrow['byRef'],
-                    ];
-                    $pendingArrow = null;
-                    $colonStartsStatement = false;
+                    $output .= $text;
+                    $arrowCtx = $this->pendingArrowContext($stack);
+                    if ($arrowCtx !== null) {
+                        $pending = $stack[$arrowCtx]['pendingArrow'];
+                        $stack[$arrowCtx]['pendingArrow'] = null;
+                        $byRef = $pending['byRef'];
+                        $wrapRef = $byRef && $this->arrowBodyIsReference($tokens, $i);
+                        if ($byRef && !$wrapRef) {
+                            // Leave the body as written so a non-variable
+                            // by-reference return still notices.
+                        } elseif ($wrapRef) {
+                            $output .= ' __ct_arrow_return_ref(__ct_arrow_enter(__FUNCTION__, __FILE__, __LINE__), ';
+                            $arrow = $this->newContext('arrow');
+                            $arrow['byRef'] = true;
+                            $arrow['wrap'] = true;
+                            $stack[] = $arrow;
+                        } else {
+                            $output .= ' __ct_arrow_enter(__FUNCTION__, __FILE__, __LINE__) ? __ct_return_value(';
+                            $arrow = $this->newContext('arrow');
+                            $arrow['byRef'] = false;
+                            $arrow['wrap'] = true;
+                            $stack[] = $arrow;
+                        }
+                    }
+                    $stack[count($stack) - 1]['colonStartsStatement'] = false;
+                    $prevClosedKind = null;
                     continue;
                 }
 
                 if ($id === T_ATTRIBUTE) {
+                    $stack[$top]['attrDepth']++;
                     $output .= $text;
-                    $colonStartsStatement = false;
+                    $stack[$top]['colonStartsStatement'] = false;
+                    $prevClosedKind = null;
                     continue;
                 }
 
                 $output .= $text;
                 if (!in_array($id, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
-                    $colonStartsStatement = false;
+                    $stack[count($stack) - 1]['colonStartsStatement'] = false;
+                    $prevClosedKind = null;
                 }
             } else {
-                // Single-character token
+                $top = count($stack) - 1;
                 if ($token === '(') {
-                    $parenDepth++;
+                    $args = $this->newContext('args');
+                    if ($stack[$top]['inParams']) {
+                        $args['inParams'] = true;
+                        $args['pendingFunction'] = $stack[$top]['pendingFunction'];
+                        $args['pendingArrow'] = $stack[$top]['pendingArrow'];
+                        $stack[$top]['pendingFunction'] = $stack[$top]['pendingFunction'];
+                    }
+                    $stack[] = $args;
                     $output .= $token;
                 } elseif ($token === ')') {
-                    $parenDepth--;
-                    if ($inFunctionParams && $pendingFunction !== null
-                        && $parenDepth === $pendingFunction['parenDepth']) {
-                        $inFunctionParams = false;
+                    if ($stack[$top]['kind'] === 'arrow') {
+                        $output .= $this->closeArrow($stack);
+                        $top = count($stack) - 1;
                     }
-                    if ($inFunctionParams && $pendingArrow !== null
-                        && $parenDepth === $pendingArrow['parenDepth']) {
-                        $inFunctionParams = false;
-                    }
-                    if ($altParenStack !== [] && $parenDepth === end($altParenStack)) {
-                        array_pop($altParenStack);
-                        $pendingAltColon = true;
+                    if ($stack[$top]['kind'] === 'args') {
+                        $closed = array_pop($stack);
+                        $top = count($stack) - 1;
+                        if ($closed['inParams']) {
+                            $stack[$top]['inParams'] = false;
+                            if ($closed['pendingFunction'] !== null) {
+                                $stack[$top]['pendingFunction'] = $closed['pendingFunction'];
+                            }
+                            if ($closed['pendingArrow'] !== null) {
+                                $stack[$top]['pendingArrow'] = $closed['pendingArrow'];
+                            }
+                        }
+                        if ($stack[$top]['pendingAlt']) {
+                            $stack[$top]['pendingAltColon'] = true;
+                            $stack[$top]['pendingAlt'] = false;
+                        }
                     }
                     $output .= $token;
                 } elseif ($token === '[') {
-                    $bracketDepth++;
+                    if ($stack[$top]['attrDepth'] > 0) {
+                        $stack[$top]['attrDepth']++;
+                    } else {
+                        $stack[] = $this->newContext('array');
+                    }
                     $output .= $token;
                 } elseif ($token === ']') {
-                    if ($bracketDepth > 0) $bracketDepth--;
+                    if ($stack[$top]['kind'] === 'arrow') {
+                        $output .= $this->closeArrow($stack);
+                        $top = count($stack) - 1;
+                    }
+                    if ($stack[$top]['attrDepth'] > 0) {
+                        $stack[$top]['attrDepth']--;
+                    } elseif ($stack[$top]['kind'] === 'array') {
+                        array_pop($stack);
+                    }
                     $output .= $token;
                 } elseif ($token === ';') {
-                    if ($this->endsReturn($returnStack, $braceDepth, $parenDepth)) {
+                    if ($stack[$top]['kind'] === 'arrow') {
+                        $output .= $this->closeArrow($stack);
+                    }
+                    if ($this->endsReturn($returnStack, count($stack))) {
                         $open = array_pop($returnStack);
                         $output .= $open['close'] === 'call' ? ');' : '; }';
-                        $colonStartsStatement = false;
-                        $pendingAltColon = false;
+                        $this->clearStatementFlags($stack);
+                        $prevClosedKind = null;
                         continue;
                     }
-                    // `function f();` in an interface or an abstract class
-                    // has no body.
-                    if ($pendingFunction !== null && !$inFunctionParams) {
-                        $pendingFunction = null;
+                    $top = count($stack) - 1;
+                    if ($stack[$top]['pendingFunction'] !== null && !$stack[$top]['inParams']) {
+                        $stack[$top]['pendingFunction'] = null;
                     }
-                    $pendingArrow = null;
-                    $pendingAltColon = false;
-                    $colonStartsStatement = false;
+                    $stack[$top]['pendingArrow'] = null;
+                    $stack[$top]['pendingTraitUse'] = false;
+                    $this->clearStatementFlags($stack);
                     $output .= $token;
                 } elseif ($token === '{') {
-                    $braceDepth++;
-                    $kind = 'code';
-                    if ($pendingClassLike) {
-                        $pendingClassLike = false;
-                        $kind = 'class';
-                    } elseif ($pendingMatch !== [] && end($pendingMatch) === $parenDepth && $prev === ')') {
-                        array_pop($pendingMatch);
-                        $kind = 'match';
+                    $top = count($stack) - 1;
+                    $newKind = 'block';
+                    if ($stack[$top]['pendingFunction'] !== null && !$stack[$top]['inParams']) {
+                        $newKind = 'block';
+                    } elseif ($stack[$top]['pendingClass']) {
+                        $stack[$top]['pendingClass'] = false;
+                        $newKind = 'class';
+                    } elseif ($stack[$top]['pendingMatch']) {
+                        $stack[$top]['pendingMatch'] = false;
+                        $newKind = 'match';
+                    } elseif ($stack[$top]['pendingTraitUse']) {
+                        $stack[$top]['pendingTraitUse'] = false;
+                        $newKind = 'trait_adapt';
+                    } elseif ($stack[$top]['pendingSwitch']) {
+                        $stack[$top]['pendingSwitch'] = false;
+                        $newKind = 'switch';
                     }
-                    $braceKinds[] = $prevBraceKind = $kind;
+                    $body = $this->newContext($newKind);
                     $output .= $token;
-                    $colonStartsStatement = false;
-                    $pendingAltColon = false;
-
-                    // Insert call tracing at function body start
-                    if ($pendingFunction !== null && !$inFunctionParams) {
+                    if ($stack[$top]['pendingFunction'] !== null && !$stack[$top]['inParams']) {
                         $output .= ' __ct_call(__FUNCTION__, __FILE__, __LINE__);';
-                        $functionStack[] = ['depth' => $braceDepth, 'byRef' => $pendingFunction['byRef']];
-                        $pendingFunction = null;
+                        $body['isFunctionBody'] = true;
+                        $body['byRef'] = $stack[$top]['pendingFunction']['byRef'];
+                        $stack[$top]['pendingFunction'] = null;
                     }
+                    $stack[] = $body;
+                    $this->clearStatementFlags($stack, $top);
                 } elseif ($token === '}') {
-                    if ($functionStack !== [] && end($functionStack)['depth'] === $braceDepth) {
-                        // On the brace's own line: trimming the whitespace
-                        // before it would drop a line break and move every
-                        // later line up by one.
-                        $output .= ' __ct_return(); ';
-                        array_pop($functionStack);
+                    if ($stack[$top]['kind'] === 'arrow') {
+                        $output .= $this->closeArrow($stack);
+                        $top = count($stack) - 1;
                     }
-                    $braceDepth--;
-                    $prevBraceKind = array_pop($braceKinds) ?? 'code';
-                    $output .= $token;
-                    $colonStartsStatement = false;
-                } elseif ($token === ':') {
-                    $isLabel = $this->isLabelColon($prev, $tokens, $i, $ternaryDepth, $braceKinds);
-                    if ($ternaryDepth > 0 && !$pendingCaseColon && !$pendingAltColon && !$isLabel) {
-                        $ternaryDepth--;
-                        $colonStartsStatement = false;
+                    if ($stack[$top]['kind'] === 'interp_expr') {
+                        array_pop($stack);
+                        $prevClosedKind = 'interp_expr';
+                    } elseif (count($stack) > 1) {
+                        $closed = array_pop($stack);
+                        if (!empty($closed['isFunctionBody'])) {
+                            $output .= ' __ct_return(); ';
+                        }
+                        $prevClosedKind = $closed['kind'];
                     } else {
-                        $colonStartsStatement = $pendingCaseColon || $pendingAltColon || $isLabel
-                            || (is_array($prev) && $prev[0] === T_ELSE);
+                        $prevClosedKind = 'block';
                     }
-                    $pendingCaseColon = false;
-                    $pendingAltColon = false;
+                    $output .= $token;
+                    $this->clearStatementFlags($stack);
+                } elseif ($token === ':') {
+                    $isLabel = $this->isLabelColon($prev, $stack[$top]);
+                    if ($stack[$top]['ternary'] > 0) {
+                        $stack[$top]['ternary']--;
+                        $stack[$top]['colonStartsStatement'] = false;
+                    } else {
+                        if ($stack[$top]['inCaseLabel']) {
+                            $stack[$top]['inCaseLabel'] = false;
+                            $stack[$top]['colonStartsStatement'] = true;
+                        } else {
+                            $stack[$top]['colonStartsStatement'] = $stack[$top]['pendingAltColon']
+                                || $isLabel
+                                || (is_array($prev) && $prev[0] === T_ELSE);
+                        }
+                    }
+                    $stack[$top]['pendingAltColon'] = false;
                     $output .= $token;
                 } elseif ($token === '?') {
                     if (!$this->isNullableQuestion($prev)) {
-                        $ternaryDepth++;
+                        $stack[$top]['ternary']++;
                     }
-                    $pendingAltColon = false;
-                    $colonStartsStatement = false;
+                    $stack[$top]['pendingAltColon'] = false;
+                    $stack[$top]['colonStartsStatement'] = false;
                     $output .= $token;
+                } elseif ($token === ',') {
+                    if ($stack[$top]['kind'] === 'arrow') {
+                        $output .= $this->closeArrow($stack);
+                    }
+                    $output .= $token;
+                    $this->clearStatementFlags($stack);
                 } else {
                     $output .= $token;
                     if ($token !== '?') {
-                        $colonStartsStatement = false;
+                        $stack[$top]['colonStartsStatement'] = false;
                     }
-                    $pendingAltColon = false;
+                    $stack[$top]['pendingAltColon'] = false;
+                    $prevClosedKind = null;
                 }
             }
         }
 
-        while ($arrowStack !== []) {
-            $open = array_pop($arrowStack);
-            $output .= $open['byRef'] ? ')' : ') : null';
+        while (count($stack) > 0 && $stack[count($stack) - 1]['kind'] === 'arrow') {
+            $output .= $this->closeArrow($stack);
         }
 
         return $output;
+    }
+
+    /** Fresh context of `$kind` with its own nested-construct state. */
+    private function newContext(string $kind): array {
+        return [
+            'kind' => $kind,
+            'pendingFunction' => null,
+            'pendingArrow' => null,
+            'pendingMatch' => false,
+            'pendingClass' => false,
+            'pendingTraitUse' => false,
+            'pendingSwitch' => false,
+            'pendingAlt' => false,
+            'pendingAltColon' => false,
+            'inCaseLabel' => false,
+            'ternary' => 0,
+            'inParams' => false,
+            'attrDepth' => 0,
+            'isFunctionBody' => false,
+            'byRef' => false,
+            'wrap' => false,
+            'delim' => null,
+            'colonStartsStatement' => false,
+        ];
+    }
+
+    private function contextAllowsStep(array $ctx): bool {
+        if (!in_array($ctx['kind'], ['block', 'switch'], true)) return false;
+        if ($ctx['inCaseLabel'] || $ctx['inParams'] || $ctx['attrDepth'] > 0) return false;
+        return true;
+    }
+
+    private function clearStatementFlags(array &$stack, ?int $index = null): void {
+        $i = $index ?? (count($stack) - 1);
+        if ($i < 0) return;
+        $stack[$i]['colonStartsStatement'] = false;
+        $stack[$i]['pendingAltColon'] = false;
+    }
+
+    private function insideFunctionBody(array $stack): bool {
+        for ($i = count($stack) - 1; $i >= 0; $i--) {
+            if (!empty($stack[$i]['isFunctionBody'])) return true;
+        }
+        return false;
+    }
+
+    private function innermostFunction(array $stack): array {
+        for ($i = count($stack) - 1; $i >= 0; $i--) {
+            if (!empty($stack[$i]['isFunctionBody'])) return $stack[$i];
+        }
+        return ['byRef' => false];
+    }
+
+    /** Index of the context that is waiting for an arrow `=>`, or null. */
+    private function pendingArrowContext(array $stack): ?int {
+        for ($i = count($stack) - 1; $i >= 0; $i--) {
+            if ($stack[$i]['pendingArrow'] !== null && !$stack[$i]['inParams']) {
+                return $i;
+            }
+        }
+        return null;
+    }
+
+    private function closeArrow(array &$stack): string {
+        $open = array_pop($stack);
+        if (empty($open['wrap'])) return '';
+        return !empty($open['byRef']) ? ')' : ') : null';
+    }
+
+    /** Whether `$token` ends an arrow body in `$ctx` before the token is consumed. */
+    private function arrowEndsBefore($token, array $ctx): bool {
+        if ($ctx['kind'] !== 'arrow') return false;
+        if (is_array($token)) {
+            return $token[0] === T_CLOSE_TAG;
+        }
+        if ($token === ':') return $ctx['ternary'] === 0;
+        return in_array($token, [',', ';'], true);
+    }
+
+    /**
+     * Whether the arrow body that starts after `=>` at `$arrowIndex` is a
+     * variable expression that can be passed by reference.
+     */
+    private function arrowBodyIsReference(array $tokens, int $arrowIndex): bool {
+        $j = $this->nextSignificant($tokens, $arrowIndex);
+        if ($j === null || !is_array($tokens[$j]) || $tokens[$j][0] !== T_VARIABLE) {
+            return false;
+        }
+        $depthParen = 0;
+        $depthBracket = 0;
+        $expectName = false;
+        for ($k = $j + 1; $k < count($tokens); $k++) {
+            $t = $tokens[$k];
+            if (is_array($t) && in_array($t[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                continue;
+            }
+            if ($expectName) {
+                if (is_array($t) && in_array($t[0], [T_STRING, T_VARIABLE], true)) {
+                    $expectName = false;
+                    continue;
+                }
+                return false;
+            }
+            if ($t === '(') { $depthParen++; continue; }
+            if ($t === ')') {
+                if ($depthParen === 0 && $depthBracket === 0) return true;
+                $depthParen--;
+                continue;
+            }
+            if ($t === '[') { $depthBracket++; continue; }
+            if ($t === ']') {
+                if ($depthBracket === 0 && $depthParen === 0) return true;
+                $depthBracket--;
+                continue;
+            }
+            if ($depthParen > 0 || $depthBracket > 0) continue;
+            if ($t === ';' || $t === ',' || $t === ':' || $t === '}' || $t === '?') return true;
+            if (is_array($t) && in_array($t[0], [T_CLOSE_TAG, T_DOUBLE_ARROW], true)) return true;
+            if (is_array($t) && in_array($t[0], [T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON], true)) {
+                $expectName = true;
+                continue;
+            }
+            return false;
+        }
+        return true;
     }
 
     /** Index of the next token after `$i` that is not whitespace or a comment. */
@@ -402,11 +598,11 @@ class CodeTracerInstrumenter {
                 && $token[0] === T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG);
     }
 
-    /** Whether a statement end at this depth terminates the innermost open `return`. */
-    private function endsReturn(array $returnStack, int $braceDepth, int $parenDepth): bool {
+    /** Whether a statement end at this stack depth terminates the innermost open `return`. */
+    private function endsReturn(array $returnStack, int $depth): bool {
         if ($returnStack === []) return false;
         $open = end($returnStack);
-        return $open['brace'] === $braceDepth && $open['paren'] === $parenDepth;
+        return $open['depth'] === $depth;
     }
 
     /**
@@ -452,26 +648,26 @@ class CodeTracerInstrumenter {
         return $next !== null && $tokens[$next] === ':';
     }
 
-    /** Whether `:` at `$i` closes a goto label. */
-    private function isLabelColon($prev, array $tokens, int $i, int $ternaryDepth, array $braceKinds): bool {
-        if ($ternaryDepth > 0) return false;
-        if ($braceKinds !== [] && end($braceKinds) !== 'code') return false;
+    /** Whether `:` at the current token closes a goto label. */
+    private function isLabelColon($prev, array $ctx): bool {
+        if ($ctx['ternary'] > 0) return false;
+        if (!in_array($ctx['kind'], ['block', 'switch'], true)) return false;
         if (!is_array($prev) || $prev[0] !== T_STRING) return false;
         return true;
     }
 
     /**
-     * Whether a statement can begin right after the token `$prev`;
-     * `$braceKind` is the kind of `$prev` when it is a brace.
+     * Whether a statement can begin right after the token `$prev`.
+     * `$closedKind` is the context a preceding `}` closed, if any.
      */
-    private function startsStatement($prev, ?string $braceKind, array $braceKinds, bool $colonStartsStatement): bool {
-        $innermost = $braceKinds === [] ? 'code' : end($braceKinds);
-        if ($prev === null) return $innermost === 'code';
-        if (is_array($prev)) return $prev[0] === T_OPEN_TAG && $innermost === 'code';
-        if ($prev === '}') return $innermost === 'code';
-        if ($innermost !== 'code') return false;
-        if ($prev === '{') return $braceKind === 'code';
-        if ($prev === ':') return $colonStartsStatement;
+    private function startsStatement($prev, ?string $closedKind, array $ctx): bool {
+        if ($prev === null) return true;
+        if (is_array($prev)) return $prev[0] === T_OPEN_TAG;
+        if ($prev === '}') {
+            return in_array($closedKind, ['block', 'switch', 'class', null], true);
+        }
+        if ($prev === '{') return in_array($ctx['kind'], ['block', 'switch'], true);
+        if ($prev === ':') return !empty($ctx['colonStartsStatement']);
         return $prev === ';';
     }
 
@@ -494,19 +690,6 @@ class CodeTracerInstrumenter {
             }
         }
         return false;
-    }
-
-    /** Whether `$token` can end an arrow-function expression. */
-    private function arrowTerminator($token): bool {
-        if (is_array($token)) return $token[0] === T_CLOSE_TAG;
-        return in_array($token, [',', ')', ']', '}', ';'], true);
-    }
-
-    /** Whether the open arrow `$arrow` ends at the current delimiter depths. */
-    private function arrowEndsAt(array $arrow, int $parenDepth, int $bracketDepth, int $braceDepth): bool {
-        return $arrow['paren'] === $parenDepth
-            && $arrow['bracket'] === $bracketDepth
-            && $arrow['brace'] === $braceDepth;
     }
 
     /** Whether `?` is a nullable-type marker rather than a ternary operator. */
