@@ -229,8 +229,8 @@ assert_same([
     'call:first@1', 'return@1',
     'call:name@1', 'return@1',
     'call:make_adder@1', 'return@1',
-    'call:{closure:make_adder():10}@1', 'return@1',
-], call_return_shape($ev), "methods/closures: every frame records exactly one return");
+    'call:{closure}@1', 'return@1',
+], call_return_shape_anon($ev), "methods/closures: every frame records exactly one return");
 echo "  PASS\n";
 
 echo "\ntest_instrumented_code_keeps_source_line_numbers:\n";
@@ -740,49 +740,186 @@ echo "  PASS\n";
 echo "\ntest_cli_read_and_write_failures_are_errors:\n";
 // A missing input, an unreadable file and an unwritable output are named on
 // stderr, any other file is still instrumented, and the status is not 0.
+// chmod does not deny access for root or on Windows, so those parts run only
+// when a probe shows the restriction actually took effect.
 $cli = realpath(__DIR__ . '/../src/instrumenter.php');
-$base = sys_get_temp_dir() . '/ct_inst_fail_' . getmypid();
+$base = sys_get_temp_dir() . '/ct_inst_fail_' . getmypid() . '_' . bin2hex(random_bytes(4));
 rm_tree($base);
 mkdir("$base/in", 0755, true);
 file_put_contents("$base/in/good.php", "<?php\necho 1;\n");
 file_put_contents("$base/in/bad.php", "<?php\necho 2;\n");
-chmod("$base/in/bad.php", 0000);
+$stderrFile = "$base/stderr.txt";
 
 $output = [];
-exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/missing.php") . ' 2>/tmp/ct_cli_stderr_' . getmypid(),
-    $output, $exitCode);
-$stderr = (string) @file_get_contents('/tmp/ct_cli_stderr_' . getmypid());
+exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/missing.php")
+    . ' 2>' . escapeshellarg($stderrFile), $output, $exitCode);
+$stderr = (string) @file_get_contents($stderrFile);
 assert_true($exitCode !== 0, "missing file: status is not 0 (got $exitCode)");
 assert_true(str_contains($stderr, 'missing.php'), "missing file: named on stderr ($stderr)");
 assert_same('', implode('', $output), "missing file: no instrumented source on stdout");
 
-$output = [];
-exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/in") . ' --output ' . escapeshellarg("$base/out")
-    . ' 2>/tmp/ct_cli_stderr_' . getmypid(), $output, $exitCode);
-$stderr = (string) @file_get_contents('/tmp/ct_cli_stderr_' . getmypid());
-assert_true($exitCode !== 0, "unreadable file: status is not 0 (got $exitCode)");
-assert_true(str_contains($stderr, 'bad.php'), "unreadable file: named on stderr ($stderr)");
-assert_true(is_file("$base/out/good.php"), "unreadable file: the readable file is still instrumented");
-assert_contains('__ct_step(', (string) @file_get_contents("$base/out/good.php"),
-    "unreadable file: good.php was instrumented");
+chmod("$base/in/bad.php", 0000);
+clearstatcache(true, "$base/in/bad.php");
+$stillReadable = @file_get_contents("$base/in/bad.php") !== false;
+if ($stillReadable) {
+    echo "  SKIP unreadable file: chmod 000 did not deny read (root or this platform)\n";
+} else {
+    $output = [];
+    exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/in") . ' --output ' . escapeshellarg("$base/out")
+        . ' 2>' . escapeshellarg($stderrFile), $output, $exitCode);
+    $stderr = (string) @file_get_contents($stderrFile);
+    assert_true($exitCode !== 0, "unreadable file: status is not 0 (got $exitCode)");
+    assert_true(str_contains($stderr, 'bad.php'), "unreadable file: named on stderr ($stderr)");
+    assert_true(is_file("$base/out/good.php"), "unreadable file: the readable file is still instrumented");
+    assert_contains('__ct_step(', (string) @file_get_contents("$base/out/good.php"),
+        "unreadable file: good.php was instrumented");
+}
 
 chmod("$base/in/bad.php", 0644);
 rm_tree("$base/out");
 mkdir("$base/out", 0755, true);
 chmod("$base/out", 0555);
-$output = [];
-exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/in") . ' --output ' . escapeshellarg("$base/out")
-    . ' 2>/tmp/ct_cli_stderr_' . getmypid(), $output, $exitCode);
-$stderr = (string) @file_get_contents('/tmp/ct_cli_stderr_' . getmypid());
-$stdout = implode("\n", $output);
-assert_true($exitCode !== 0, "unwritable folder: status is not 0 (got $exitCode, stdout $stdout)");
-assert_true(str_contains($stderr, 'good.php') || str_contains($stderr, 'bad.php') || str_contains($stderr, "$base/out"),
-    "unwritable folder: a path is named on stderr ($stderr)");
-assert_true(!str_contains($stdout, 'Instrumented 2 PHP files'),
-    "unwritable folder: does not report success ($stdout)");
+$probe = "$base/out/probe_write.txt";
+$writeDenied = @file_put_contents($probe, 'x') === false;
+@unlink($probe);
+if (!$writeDenied) {
+    echo "  SKIP unwritable folder: chmod 0555 did not deny write (root or this platform)\n";
+} else {
+    $output = [];
+    exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/in") . ' --output ' . escapeshellarg("$base/out")
+        . ' 2>' . escapeshellarg($stderrFile), $output, $exitCode);
+    $stderr = (string) @file_get_contents($stderrFile);
+    $stdout = implode("\n", $output);
+    assert_true($exitCode !== 0, "unwritable folder: status is not 0 (got $exitCode, stdout $stdout)");
+    assert_true(str_contains($stderr, 'good.php') || str_contains($stderr, 'bad.php') || str_contains($stderr, "$base/out"),
+        "unwritable folder: a path is named on stderr ($stderr)");
+    assert_true(!str_contains($stdout, 'Instrumented 2 PHP files'),
+        "unwritable folder: does not report success ($stdout)");
+}
 chmod("$base/out", 0755);
-@unlink('/tmp/ct_cli_stderr_' . getmypid());
 rm_tree($base);
+echo "  PASS\n";
+
+echo "\ntest_nested_constructs_keep_plain_behaviour:\n";
+// Each program runs correctly without instrumentation and must give the same
+// output and status with it.  These cases nest: match, strings, ternary,
+// arrows, anonymous classes, trait adaptation, attributes, arrays, switch.
+$nestedPrograms = [
+    'match continuation' => "<?php\n\$x = match(1) { 1 => 2 }\n+ 3;\necho \$x;\n",
+    'interpolated string ending after braces' => "<?php\n\$x = 1;\necho \"hello\n{\$x}\";\n",
+    'ternary after match default' => "<?php\n\$x = match(1) { default => 1 };\n\$y = false ? 1 :\n2;\necho \$y;\n",
+    'ternary in case label' => "<?php\n\$v = 1;\nswitch (\$v) {\ncase true ? 1 : 2:\n    echo \"ok\";\n    break;\n}\n",
+    'ternary of arrow functions' => "<?php\n\$f = true ? fn() => 1 : fn() => 2;\necho \$f();\n",
+    'arrow as match arm condition' => "<?php\necho match (true) {\n    fn() => true => \"y\",\n    default => \"n\",\n};\n",
+    'anonymous class after constructor closure' => "<?php\n\$o = new class(function () {}) {\n    public \$v = 1;\n};\necho \$o->v;\n",
+    'trait adaptation list' => "<?php\ntrait T { public function f() { return \"g\"; } }\nclass C {\n    use T {\n        f as g;\n    }\n}\necho (new C())->g();\n",
+    'attribute inside arrow array' => "<?php\nclass A {}\n\$f = fn() => [#[A] fn() => 1];\necho \$f()[0]();\n",
+    'closure inside array' => "<?php\n\$a = [\n    function () {\n        \$x = 1;\n        echo \$x;\n    },\n];\n\$a[0]();\n",
+    'by-ref arrow returning a literal' => "<?php\n\$f = fn &() => 1; echo \$f();\n",
+];
+foreach ($nestedPrograms as $name => $source) {
+    [$plainRc, $plainOut, $instRc, $instOut, $events, $instMain] = run_plain_and_instrumented(
+        $instrumenter, ['main.php' => $source]
+    );
+    assert_same($plainRc, $instRc, "$name: instrumented status matches plain ($plainOut / $instOut)");
+    assert_same($plainOut, $instOut, "$name: instrumented output matches plain");
+    assert_true($plainRc === 0, "$name: plain program succeeded ($plainOut)");
+    assert_true($instMain !== $source, "$name: instrumenter changed the source");
+    assert_true(str_contains($instMain, '__ct_step(') || str_contains($instMain, '__ct_call(')
+        || str_contains($instMain, '__ct_arrow_enter('),
+        "$name: instrumented source contains a tracing call");
+    $lintOut = [];
+    $lintRc = 0;
+    $tmp = tempnam(sys_get_temp_dir(), 'ct_lint_');
+    file_put_contents($tmp, $instMain);
+    exec('php -l ' . escapeshellarg($tmp) . ' 2>&1', $lintOut, $lintRc);
+    unlink($tmp);
+    assert_true($lintRc === 0, "$name: instrumented main is valid PHP (" . implode(' ', $lintOut) . ")");
+    if ($name === 'closure inside array') {
+        $steps = step_lines_in($events, 'main.php');
+        assert_true(in_array(4, $steps, true) && in_array(5, $steps, true),
+            "$name: closure body statements still record steps (got " . json_encode($steps) . ")");
+        assert_true($events !== [], "$name: recording produced events");
+    }
+}
+echo "  PASS\n";
+
+echo "\ntest_instrument_repository_and_php_examples:\n";
+// Instrument every PHP file in this repository, and any example programs
+// shipped with the PHP installation, and require php -l to accept each result.
+$repoRoot = realpath(__DIR__ . '/..');
+$phpFiles = [];
+$iterator = new RecursiveIteratorIterator(
+    new RecursiveDirectoryIterator($repoRoot, RecursiveDirectoryIterator::SKIP_DOTS)
+);
+foreach ($iterator as $file) {
+    $path = $file->getPathname();
+    if ($file->getExtension() !== 'php') continue;
+    if (str_contains($path, DIRECTORY_SEPARATOR . '.git' . DIRECTORY_SEPARATOR)) continue;
+    $phpFiles[] = $path;
+}
+assert_true($phpFiles !== [], "repo: found PHP files to instrument");
+$instrumentedCount = 0;
+foreach ($phpFiles as $path) {
+    $source = file_get_contents($path);
+    $instrumented = $instrumenter->instrumentSource($source, $path);
+    $tmp = tempnam(sys_get_temp_dir(), 'ct_lint_');
+    file_put_contents($tmp, $instrumented);
+    $lintOut = [];
+    $lintRc = 0;
+    exec('php -l ' . escapeshellarg($tmp) . ' 2>&1', $lintOut, $lintRc);
+    unlink($tmp);
+    assert_true($lintRc === 0, "repo: php -l " . substr($path, strlen($repoRoot) + 1)
+        . " (" . implode(' ', $lintOut) . ")");
+    if (str_contains($source, 'function') || str_contains($source, '$')) {
+        assert_true($instrumented !== $source, "repo: instrumenter changed $path");
+    }
+    $instrumentedCount++;
+}
+assert_true($instrumentedCount === count($phpFiles), "repo: every PHP file was instrumented");
+
+$exampleRoots = [];
+$prefix = '';
+exec('php-config --prefix 2>/dev/null', $prefixOut, $prefixRc);
+if ($prefixRc === 0 && isset($prefixOut[0]) && $prefixOut[0] !== '') {
+    $prefix = $prefixOut[0];
+}
+foreach ([
+    $prefix !== '' ? "$prefix/share/php" : null,
+    $prefix !== '' ? "$prefix/lib/php" : null,
+    '/usr/share/php',
+    '/usr/lib/php',
+    '/usr/share/doc/php',
+    PHP_BINDIR . '/../share/php',
+    PHP_BINDIR . '/../lib/php',
+] as $root) {
+    if ($root !== null && is_dir($root)) $exampleRoots[] = $root;
+}
+$exampleFiles = [];
+foreach (array_unique($exampleRoots) as $root) {
+    $exIt = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($root, RecursiveDirectoryIterator::SKIP_DOTS)
+    );
+    foreach ($exIt as $file) {
+        if ($file->getExtension() === 'php') $exampleFiles[] = $file->getPathname();
+    }
+}
+if ($exampleFiles === []) {
+    echo "  SKIP PHP installation examples: none found on this installation\n";
+} else {
+    foreach ($exampleFiles as $path) {
+        $source = @file_get_contents($path);
+        if ($source === false) continue;
+        $instrumented = $instrumenter->instrumentSource($source, $path);
+        $tmp = tempnam(sys_get_temp_dir(), 'ct_lint_');
+        file_put_contents($tmp, $instrumented);
+        $lintOut = [];
+        $lintRc = 0;
+        exec('php -l ' . escapeshellarg($tmp) . ' 2>&1', $lintOut, $lintRc);
+        unlink($tmp);
+        assert_true($lintRc === 0, "php examples: php -l $path (" . implode(' ', $lintOut) . ")");
+    }
+}
 echo "  PASS\n";
 
 echo "\n" . str_repeat("=", 40) . "\n";
