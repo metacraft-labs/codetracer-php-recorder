@@ -4,7 +4,7 @@
  *
  * Transforms PHP source files by inserting tracing calls:
  * - __ct_step(__FILE__, __LINE__) at each statement
- * - __ct_call(__FUNCTION__, func_get_args()) at function entry
+ * - __ct_call(__FUNCTION__, __FILE__, __LINE__) at function entry
  * - Variable capture via __ct_var()
  *
  * Usage:
@@ -14,17 +14,24 @@
 
 class CodeTracerInstrumenter {
 
+    /** Number of files the last directory run could not read or write. */
+    public int $failureCount = 0;
+
     public function instrumentFile(string $inputPath): string {
-        $source = file_get_contents($inputPath);
+        $source = @file_get_contents($inputPath);
+        if ($source === false) {
+            throw new RuntimeException("Cannot read $inputPath");
+        }
         return $this->instrumentSource($source, $inputPath);
     }
 
     /**
      * Instrument one PHP source.
      *
-     * Every function body -- top-level functions, methods and closures --
-     * records a `call` when it is entered and exactly one `return` when it is
-     * left, so the events nest properly whichever way a frame leaves:
+     * Every function body -- top-level functions, methods, closures and
+     * arrow functions -- records a `call` when it is entered and exactly one
+     * `return` when it is left, so the events nest properly whichever way a
+     * frame leaves:
      *
      *  - `return EXPR;` becomes `return __ct_return_value(EXPR);`.  The
      *    expression (and any call it makes) is evaluated first, so the
@@ -36,6 +43,11 @@ class CodeTracerInstrumenter {
      *    single statement after a brace-less `if`.
      *  - Falling off the end of the body records the return just before the
      *    closing brace.
+     *  - An arrow function `fn(...) => EXPR` becomes
+     *    `fn(...) => __ct_arrow_enter(...) ? __ct_return_value(EXPR) : null`
+     *    (or `__ct_arrow_return_ref(__ct_arrow_enter(...), EXPR)` when it
+     *    returns by reference), so `$this`, nested arrows and argument lists
+     *    keep working.
      *
      * Every insertion goes into an existing line and no line break is added or
      * removed, so the instrumented code keeps the source's line numbers:
@@ -56,26 +68,44 @@ class CodeTracerInstrumenter {
         $output = '';
         $braceDepth = 0;
         $parenDepth = 0;
+        $bracketDepth = 0;
         $lastLine = 0;
         $needsStep = false;
         // A `function` keyword was seen and its body `{` is still to come.
         $pendingFunction = null;   // ['byRef' => bool, 'parenDepth' => int] or null
+        // A `fn` keyword was seen and its `=>` is still to come.
+        $pendingArrow = null;
         $inFunctionParams = false;
         // Open function bodies, innermost last: ['depth' => brace depth inside
         // the body, 'byRef' => bool].
         $functionStack = [];
+        // Open arrow-function expressions, innermost last:
+        // ['paren' => int, 'bracket' => int, 'brace' => int, 'byRef' => bool].
+        $arrowStack = [];
         // Open `return` statements awaiting their terminating `;`, innermost
         // last: ['brace' => int, 'paren' => int, 'close' => string].
         $returnStack = [];
         // The kind of every open brace, innermost last: 'code' (a block, a
-        // function, class or closure body), 'match' (the arm list of a
-        // `match`) or 'interp' (string interpolation).  Only a 'code' brace
-        // is followed by a statement.  `$prevBraceKind` is the kind of the
-        // brace `$prev` is, when it is one.
+        // function, class or closure body), 'class' (class/interface/trait/enum
+        // member list), 'match' (the arm list of a `match`) or 'interp'
+        // (string interpolation).  Only a 'code' brace is followed by a
+        // statement.  `$prevBraceKind` is the kind of the brace `$prev` is,
+        // when it is one.
         $braceKinds = [];
         $prevBraceKind = null;
         // Paren depths of `match` keywords whose arm list `{` is still to come.
         $pendingMatch = [];
+        // `{` of a class-like declaration is still to come.
+        $pendingClassLike = false;
+        // `case` / `default` / alternative-syntax header / label whose `:`
+        // is still to come, and whether the last `:` begins a statement list.
+        $pendingCaseColon = false;
+        $pendingAltColon = false;
+        $colonStartsStatement = false;
+        $ternaryDepth = 0;
+        // Paren depth of the innermost `if (` / `for (` / ... whose `)` may
+        // be followed by `:`.
+        $altParenStack = [];
 
         // The last significant (non-whitespace, non-comment) source token
         // before the current one, and the delimiter of the string literal
@@ -97,36 +127,79 @@ class CodeTracerInstrumenter {
                 $inString = $inString === null ? $token : ($inString === $token ? null : $inString);
             }
 
+            if (is_array($token) && $token[2] > 0 && $token[2] !== $lastLine) {
+                $lastLine = $token[2];
+                $needsStep = true;
+            }
+            // A newline is reported on the line it leaves, so a statement
+            // that begins with a character token (`(`, `[`, `"`) would
+            // otherwise keep the previous line and miss its step.
+            if (is_array($token) && $token[0] === T_WHITESPACE && str_contains($token[1], "\n")) {
+                $lastLine = $token[2] + substr_count($token[1], "\n");
+                $needsStep = true;
+            }
+
+            // Close arrow-function wrappers before a terminator that ends the
+            // expression, innermost first.
+            if ($arrowStack !== [] && $this->arrowTerminator($token)) {
+                while ($arrowStack !== [] && $this->arrowEndsAt(end($arrowStack), $parenDepth, $bracketDepth, $braceDepth)) {
+                    $open = array_pop($arrowStack);
+                    $output .= $open['byRef'] ? ')' : ') : null';
+                }
+            }
+
+            // Insert a step event before a statement that begins a new
+            // line.  A statement begins only after `;`, `{`, `}`, `: ` of a
+            // label / case / alternative-syntax header, or the open tag,
+            // outside parentheses and strings; a line break anywhere else
+            // (inside an expression, after `static`, before `else`, in the
+            // brace-less body of an `if`) is not a place where a call can
+            // be inserted.
+            if ($needsStep && $parenDepth === 0 && $bracketDepth === 0 && !$inFunctionParams && $inString === null
+                && $this->isStatementStart($token, $tokens, $i, $ternaryDepth)
+                && $this->startsStatement($prev, $prevBraceKind, $braceKinds, $colonStartsStatement)
+                && !(is_array($token) && $token[0] === T_WHILE && $this->isDoWhileTail($tokens, $i))) {
+                $output .= "__ct_step(__FILE__, $lastLine); ";
+                $needsStep = false;
+            }
+
             if (is_array($token)) {
                 [$id, $text, $line] = $token;
 
-                // Track line changes for step events
-                if ($line !== $lastLine && $line > 0) {
-                    $lastLine = $line;
-                    $needsStep = true;
-                }
-
-                // Insert a step event before a statement that begins a new
-                // line.  A statement begins only after `;`, `{`, `}` or the
-                // open tag, outside parentheses and strings; a line break
-                // anywhere else (inside an expression, after `static`, before
-                // `else`, in the brace-less body of an `if`) is not a place
-                // where a call can be inserted.
-                if ($needsStep && $parenDepth === 0 && !$inFunctionParams && $inString === null
-                    && $this->isStatementStart($id) && $this->startsStatement($prev, $prevBraceKind)
-                    && !($id === T_WHILE && $this->isDoWhileTail($tokens, $i))) {
-                    $output .= "__ct_step(__FILE__, $line); ";
-                    $needsStep = false;
-                }
-
                 if ($id === T_MATCH) {
                     $pendingMatch[] = $parenDepth;
+                }
+
+                if (in_array($id, [T_IF, T_ELSEIF, T_FOR, T_FOREACH, T_WHILE, T_SWITCH, T_DECLARE], true)) {
+                    $altParenStack[] = $parenDepth;
+                }
+
+                if ($id === T_CASE || $id === T_DEFAULT) {
+                    $pendingCaseColon = true;
+                }
+
+                if (in_array($id, [T_CLASS, T_INTERFACE, T_TRAIT], true)
+                    || (defined('T_ENUM') && $id === T_ENUM)) {
+                    if (!($id === T_CLASS && is_array($prev) && $prev[0] === T_DOUBLE_COLON)) {
+                        $pendingClassLike = true;
+                    }
                 }
 
                 // `use function Foo\bar;` imports a name; it opens no body.
                 if ($id === T_FUNCTION && !(is_array($prev) && $prev[0] === T_USE)) {
                     $next = $this->nextSignificant($tokens, $i);
                     $pendingFunction = [
+                        'byRef' => $next !== null && $this->isAmpersand($tokens[$next]),
+                        'parenDepth' => $parenDepth,
+                    ];
+                    $inFunctionParams = true;
+                    $output .= $text;
+                    continue;
+                }
+
+                if ($id === T_FN) {
+                    $next = $this->nextSignificant($tokens, $i);
+                    $pendingArrow = [
                         'byRef' => $next !== null && $this->isAmpersand($tokens[$next]),
                         'parenDepth' => $parenDepth,
                     ];
@@ -162,7 +235,34 @@ class CodeTracerInstrumenter {
                     $output .= $open['close'] === 'call' ? ');' : '; }';
                 }
 
+                if ($id === T_DOUBLE_ARROW && $pendingArrow !== null && !$inFunctionParams) {
+                    $output .= $text;
+                    if ($pendingArrow['byRef']) {
+                        $output .= ' __ct_arrow_return_ref(__ct_arrow_enter(__FUNCTION__, __FILE__, __LINE__), ';
+                    } else {
+                        $output .= ' __ct_arrow_enter(__FUNCTION__, __FILE__, __LINE__) ? __ct_return_value(';
+                    }
+                    $arrowStack[] = [
+                        'paren' => $parenDepth,
+                        'bracket' => $bracketDepth,
+                        'brace' => $braceDepth,
+                        'byRef' => $pendingArrow['byRef'],
+                    ];
+                    $pendingArrow = null;
+                    $colonStartsStatement = false;
+                    continue;
+                }
+
+                if ($id === T_ATTRIBUTE) {
+                    $output .= $text;
+                    $colonStartsStatement = false;
+                    continue;
+                }
+
                 $output .= $text;
+                if (!in_array($id, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                    $colonStartsStatement = false;
+                }
             } else {
                 // Single-character token
                 if ($token === '(') {
@@ -174,11 +274,27 @@ class CodeTracerInstrumenter {
                         && $parenDepth === $pendingFunction['parenDepth']) {
                         $inFunctionParams = false;
                     }
+                    if ($inFunctionParams && $pendingArrow !== null
+                        && $parenDepth === $pendingArrow['parenDepth']) {
+                        $inFunctionParams = false;
+                    }
+                    if ($altParenStack !== [] && $parenDepth === end($altParenStack)) {
+                        array_pop($altParenStack);
+                        $pendingAltColon = true;
+                    }
+                    $output .= $token;
+                } elseif ($token === '[') {
+                    $bracketDepth++;
+                    $output .= $token;
+                } elseif ($token === ']') {
+                    if ($bracketDepth > 0) $bracketDepth--;
                     $output .= $token;
                 } elseif ($token === ';') {
                     if ($this->endsReturn($returnStack, $braceDepth, $parenDepth)) {
                         $open = array_pop($returnStack);
                         $output .= $open['close'] === 'call' ? ');' : '; }';
+                        $colonStartsStatement = false;
+                        $pendingAltColon = false;
                         continue;
                     }
                     // `function f();` in an interface or an abstract class
@@ -186,16 +302,24 @@ class CodeTracerInstrumenter {
                     if ($pendingFunction !== null && !$inFunctionParams) {
                         $pendingFunction = null;
                     }
+                    $pendingArrow = null;
+                    $pendingAltColon = false;
+                    $colonStartsStatement = false;
                     $output .= $token;
                 } elseif ($token === '{') {
                     $braceDepth++;
                     $kind = 'code';
-                    if ($pendingMatch !== [] && end($pendingMatch) === $parenDepth && $prev === ')') {
+                    if ($pendingClassLike) {
+                        $pendingClassLike = false;
+                        $kind = 'class';
+                    } elseif ($pendingMatch !== [] && end($pendingMatch) === $parenDepth && $prev === ')') {
                         array_pop($pendingMatch);
                         $kind = 'match';
                     }
                     $braceKinds[] = $prevBraceKind = $kind;
                     $output .= $token;
+                    $colonStartsStatement = false;
+                    $pendingAltColon = false;
 
                     // Insert call tracing at function body start
                     if ($pendingFunction !== null && !$inFunctionParams) {
@@ -214,10 +338,39 @@ class CodeTracerInstrumenter {
                     $braceDepth--;
                     $prevBraceKind = array_pop($braceKinds) ?? 'code';
                     $output .= $token;
+                    $colonStartsStatement = false;
+                } elseif ($token === ':') {
+                    $isLabel = $this->isLabelColon($prev, $tokens, $i, $ternaryDepth, $braceKinds);
+                    if ($ternaryDepth > 0 && !$pendingCaseColon && !$pendingAltColon && !$isLabel) {
+                        $ternaryDepth--;
+                        $colonStartsStatement = false;
+                    } else {
+                        $colonStartsStatement = $pendingCaseColon || $pendingAltColon || $isLabel
+                            || (is_array($prev) && $prev[0] === T_ELSE);
+                    }
+                    $pendingCaseColon = false;
+                    $pendingAltColon = false;
+                    $output .= $token;
+                } elseif ($token === '?') {
+                    if (!$this->isNullableQuestion($prev)) {
+                        $ternaryDepth++;
+                    }
+                    $pendingAltColon = false;
+                    $colonStartsStatement = false;
+                    $output .= $token;
                 } else {
                     $output .= $token;
+                    if ($token !== '?') {
+                        $colonStartsStatement = false;
+                    }
+                    $pendingAltColon = false;
                 }
             }
+        }
+
+        while ($arrowStack !== []) {
+            $open = array_pop($arrowStack);
+            $output .= $open['byRef'] ? ')' : ') : null';
         }
 
         return $output;
@@ -258,24 +411,67 @@ class CodeTracerInstrumenter {
 
     /**
      * Tokens that can begin a statement worth a step.  `else`, `elseif`,
-     * `catch`, `finally` and `case` continue a statement already open, so
-     * nothing may be inserted before them.
+     * `catch`, `finally`, `case` and `default` continue a statement already
+     * open; `namespace`, `use` and `declare` must stay first; labels and
+     * attributes are not statements.  Alternative-syntax closers (`endif`,
+     * ...) are not statements either.
      */
-    private function isStatementStart(int $tokenId): bool {
-        return in_array($tokenId, [
-            T_VARIABLE, T_IF, T_WHILE, T_FOR, T_FOREACH,
-            T_SWITCH, T_RETURN, T_ECHO, T_PRINT, T_THROW, T_TRY,
-        ]);
+    private function isStatementStart($token, array $tokens, int $i, int $ternaryDepth): bool {
+        if (is_array($token)) {
+            $id = $token[0];
+            if (in_array($id, [
+                T_WHITESPACE, T_COMMENT, T_DOC_COMMENT, T_OPEN_TAG, T_CLOSE_TAG,
+                T_INLINE_HTML, T_ELSE, T_ELSEIF, T_CATCH, T_FINALLY, T_CASE,
+                T_DEFAULT, T_NAMESPACE, T_USE, T_DECLARE, T_ENDIF, T_ENDWHILE,
+                T_ENDFOR, T_ENDFOREACH, T_ENDSWITCH, T_ENDDECLARE, T_ATTRIBUTE,
+                T_DOUBLE_ARROW,
+            ], true)) {
+                return false;
+            }
+            if ($this->isLabel($tokens, $i, $ternaryDepth)) {
+                return false;
+            }
+            return true;
+        }
+        return in_array($token, ['(', '[', '+', '-', '!', '@', '~', '\\', '"', '`'], true);
+    }
+
+    /** Whether the token at `$i` is a goto label (`name:`). */
+    private function isLabel(array $tokens, int $i, int $ternaryDepth): bool {
+        if ($ternaryDepth > 0) return false;
+        $token = $tokens[$i];
+        if (!is_array($token)) return false;
+        $nameTokens = [T_STRING];
+        if (defined('T_NAME_QUALIFIED')) $nameTokens[] = T_NAME_QUALIFIED;
+        if (defined('T_NAME_FULLY_QUALIFIED')) $nameTokens[] = T_NAME_FULLY_QUALIFIED;
+        if (defined('T_NAME_RELATIVE')) $nameTokens[] = T_NAME_RELATIVE;
+        if (!in_array($token[0], $nameTokens, true)) {
+            return false;
+        }
+        $next = $this->nextSignificant($tokens, $i);
+        return $next !== null && $tokens[$next] === ':';
+    }
+
+    /** Whether `:` at `$i` closes a goto label. */
+    private function isLabelColon($prev, array $tokens, int $i, int $ternaryDepth, array $braceKinds): bool {
+        if ($ternaryDepth > 0) return false;
+        if ($braceKinds !== [] && end($braceKinds) !== 'code') return false;
+        if (!is_array($prev) || $prev[0] !== T_STRING) return false;
+        return true;
     }
 
     /**
      * Whether a statement can begin right after the token `$prev`;
      * `$braceKind` is the kind of `$prev` when it is a brace.
      */
-    private function startsStatement($prev, ?string $braceKind): bool {
-        if ($prev === null) return true;
-        if (is_array($prev)) return $prev[0] === T_OPEN_TAG;
-        if ($prev === '{' || $prev === '}') return $braceKind === 'code';
+    private function startsStatement($prev, ?string $braceKind, array $braceKinds, bool $colonStartsStatement): bool {
+        $innermost = $braceKinds === [] ? 'code' : end($braceKinds);
+        if ($prev === null) return $innermost === 'code';
+        if (is_array($prev)) return $prev[0] === T_OPEN_TAG && $innermost === 'code';
+        if ($prev === '}') return $innermost === 'code';
+        if ($innermost !== 'code') return false;
+        if ($prev === '{') return $braceKind === 'code';
+        if ($prev === ':') return $colonStartsStatement;
         return $prev === ';';
     }
 
@@ -300,9 +496,38 @@ class CodeTracerInstrumenter {
         return false;
     }
 
+    /** Whether `$token` can end an arrow-function expression. */
+    private function arrowTerminator($token): bool {
+        if (is_array($token)) return $token[0] === T_CLOSE_TAG;
+        return in_array($token, [',', ')', ']', '}', ';'], true);
+    }
+
+    /** Whether the open arrow `$arrow` ends at the current delimiter depths. */
+    private function arrowEndsAt(array $arrow, int $parenDepth, int $bracketDepth, int $braceDepth): bool {
+        return $arrow['paren'] === $parenDepth
+            && $arrow['bracket'] === $bracketDepth
+            && $arrow['brace'] === $braceDepth;
+    }
+
+    /** Whether `?` is a nullable-type marker rather than a ternary operator. */
+    private function isNullableQuestion($prev): bool {
+        if ($prev === '(' || $prev === ',' || $prev === ':' || $prev === '|' || $prev === '&'
+            || $prev === '=' || $this->isAmpersand($prev)) {
+            return true;
+        }
+        if (!is_array($prev)) return false;
+        return in_array($prev[0], [
+            T_FUNCTION, T_FN, T_PUBLIC, T_PROTECTED, T_PRIVATE, T_STATIC,
+            T_VAR, T_READONLY, T_CONST,
+        ], true);
+    }
+
     public function instrumentDirectory(string $inputDir, string $outputDir): int {
-        if (!is_dir($outputDir)) {
-            mkdir($outputDir, 0755, true);
+        $this->failureCount = 0;
+        if (!is_dir($outputDir) && !@mkdir($outputDir, 0755, true) && !is_dir($outputDir)) {
+            fwrite(STDERR, "Cannot write $outputDir\n");
+            $this->failureCount++;
+            return 0;
         }
 
         $count = 0;
@@ -311,23 +536,35 @@ class CodeTracerInstrumenter {
         );
 
         foreach ($iterator as $file) {
-            if ($file->getExtension() !== 'php') {
-                // Copy non-PHP files as-is
-                $relPath = substr($file->getPathname(), strlen($inputDir));
-                $destPath = $outputDir . $relPath;
-                $destDir = dirname($destPath);
-                if (!is_dir($destDir)) mkdir($destDir, 0755, true);
-                copy($file->getPathname(), $destPath);
-                continue;
-            }
-
             $relPath = substr($file->getPathname(), strlen($inputDir));
             $destPath = $outputDir . $relPath;
             $destDir = dirname($destPath);
-            if (!is_dir($destDir)) mkdir($destDir, 0755, true);
+            if (!is_dir($destDir) && !@mkdir($destDir, 0755, true) && !is_dir($destDir)) {
+                fwrite(STDERR, "Cannot write $destPath\n");
+                $this->failureCount++;
+                continue;
+            }
 
-            $instrumented = $this->instrumentFile($file->getPathname());
-            file_put_contents($destPath, $instrumented);
+            if ($file->getExtension() !== 'php') {
+                if (!@copy($file->getPathname(), $destPath)) {
+                    fwrite(STDERR, "Cannot write $destPath\n");
+                    $this->failureCount++;
+                }
+                continue;
+            }
+
+            try {
+                $instrumented = $this->instrumentFile($file->getPathname());
+            } catch (RuntimeException $e) {
+                fwrite(STDERR, $e->getMessage() . "\n");
+                $this->failureCount++;
+                continue;
+            }
+            if (@file_put_contents($destPath, $instrumented) === false) {
+                fwrite(STDERR, "Cannot write $destPath\n");
+                $this->failureCount++;
+                continue;
+            }
             $count++;
         }
 
@@ -345,8 +582,17 @@ if (php_sapi_name() === 'cli' && isset($argv[1])) {
             $outputDir = $argv[3];
         }
         $count = $instrumenter->instrumentDirectory($argv[1], $outputDir);
+        if ($instrumenter->failureCount > 0) {
+            fwrite(STDERR, "Failed to instrument {$instrumenter->failureCount} path(s)\n");
+            exit(1);
+        }
         echo "Instrumented $count PHP files → $outputDir\n";
     } else {
-        echo $instrumenter->instrumentFile($argv[1]);
+        try {
+            echo $instrumenter->instrumentFile($argv[1]);
+        } catch (RuntimeException $e) {
+            fwrite(STDERR, $e->getMessage() . "\n");
+            exit(1);
+        }
     }
 }

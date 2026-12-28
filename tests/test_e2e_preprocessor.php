@@ -178,6 +178,7 @@ mkdir($traces);
 [$rc, $out] = run_with_runtime($prog, ['CODETRACER_ENABLED' => '1', 'CODETRACER_TRACE_DIR' => $traces]);
 assert_same(0, $rc, "event fields: exit code ($out)");
 assert_same([
+    ['type' => 'step', 'file' => $prog, 'line' => 2],
     ['type' => 'step', 'file' => $prog, 'line' => 5],
     ['type' => 'call', 'function' => 'square', 'file' => $prog, 'line' => 2, 'depth' => 1],
     ['type' => 'step', 'file' => $prog, 'line' => 3],
@@ -189,7 +190,7 @@ echo "\ntest_runtime_appends_across_runs:\n";
 // A second recording into the same directory adds to the file.
 [$rc, $out] = run_with_runtime($prog, ['CODETRACER_ENABLED' => '1', 'CODETRACER_TRACE_DIR' => $traces]);
 assert_same(0, $rc, "append: exit code ($out)");
-assert_same(8, count(read_events("$traces/trace_events.jsonl")), "append: both runs' events kept");
+assert_same(10, count(read_events("$traces/trace_events.jsonl")), "append: both runs' events kept");
 echo "  PASS\n";
 
 echo "\ntest_runtime_explicit_flush_does_not_repeat_events:\n";

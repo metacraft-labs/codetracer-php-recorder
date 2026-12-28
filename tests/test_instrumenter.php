@@ -334,14 +334,15 @@ assert_same("B!\n2|B!\n3", $out, "step insertion: output");
 assert_same(['call:tally@1', 'return@1', 'call:tally@1', 'return@1'], call_return_shape($ev),
     "step insertion: one return per call");
 $stepLines = array_map(fn($e) => $e['line'], array_values(array_filter($ev, fn($e) => $e['type'] === 'step')));
-// Statements that begin a line, in execution order: echo (35), then per
-// tally(1) call $calls++ (4), $total = (5), if (7), if (9), $kind = "big"
-// (10), switch (15), try (22), $kind .= "" (23), $kind .= "!" (29), $msg =
-// (31) and return (33).  `static` (3), the continuation line (6), the
-// brace-less `return 0` (8), `else` (12), `case` (16) and what follows its
-// colon (17), `break` (18) and the string's second line (32) record none.
-$perCall = [4, 5, 7, 9, 10, 15, 22, 23, 29, 31, 33];
-assert_same(array_merge([35], $perCall, $perCall), $stepLines, "step insertion: steps at statement starts only");
+// Statements that begin a line, in execution order: the function declaration
+// (2), echo (35), then per tally(1) call static (3), $calls++ (4), $total =
+// (5), if (7), if (9), $kind = "big" (10), switch (15), $kind = "B" (17),
+// break (18), try (22), $kind .= "" (23), $kind .= "!" (29), $msg = (31)
+// and return (33).  The continuation line (6), the brace-less `return 0`
+// (8), `else` (12), `case` (16) and the string's second line (32) record
+// none.
+$perCall = [3, 4, 5, 7, 9, 10, 15, 17, 18, 22, 23, 29, 31, 33];
+assert_same(array_merge([2, 35], $perCall, $perCall), $stepLines, "step insertion: steps at statement starts only");
 echo "  PASS\n";
 
 echo "\ntest_no_insertion_inside_match_do_while_or_use_function:\n";
@@ -375,10 +376,10 @@ assert_same('big3', $out, "match/do-while/use function: output");
 assert_same(['call:N\pick@1', 'return@1'], call_return_shape($ev),
     "match/do-while/use function: only the function records a call");
 $stepLines = array_map(fn($e) => $e['line'], array_values(array_filter($ev, fn($e) => $e['type'] === 'step')));
-// $n = (4), if (5), $n = strlen (6), echo (20); in pick: $r = (9), $i = 0
-// (13), $i++ (15) three times, return (18).  The arms (10, 11) and the
-// `while` (17) record none.
-assert_same([4, 5, 6, 20, 9, 13, 15, 15, 15, 18], $stepLines,
+// $n = (4), if (5), $n = strlen (6), pick's declaration (8), echo (20); in
+// pick: $r = (9), $i = 0 (13), do (14), $i++ (15) three times, return (18).
+// The arms (10, 11) and the `while` (17) record none.
+assert_same([4, 5, 6, 8, 20, 9, 13, 14, 15, 15, 15, 18], $stepLines,
     "match/do-while/use function: steps at statement starts only");
 echo "  PASS\n";
 
@@ -555,6 +556,232 @@ exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/src") . ' 2>&1'
 assert_same(0, $exitCode, "cli default: exit code");
 assert_same($instrumenter->instrumentSource($source), @file_get_contents("$base/src_instrumented/app.php"),
     "cli default: instrumented file written into <dir>_instrumented");
+rm_tree($base);
+echo "  PASS\n";
+
+// ---------------------------------------------------------------------------
+// Every statement gets a step, every function body (including arrow
+// functions) records a call and exactly one return, and a file that cannot
+// be read or written is an error.  The instrumented program must print the
+// same output and exit with the same status as the original.
+// ---------------------------------------------------------------------------
+
+/**
+ * Run `$path` with `$phpFlags`.  Returns [exit code, stdout+stderr].
+ * `$env` is a prefix such as `CODETRACER_ENABLED=1 `.
+ */
+function run_php_file(string $path, string $phpFlags = '', string $env = ''): array {
+    $output = [];
+    $exitCode = 0;
+    exec($env . 'php ' . $phpFlags . ' ' . escapeshellarg($path) . ' 2>&1', $output, $exitCode);
+    return [$exitCode, implode("\n", $output)];
+}
+
+/** Step lines recorded for `$file` (basename match), in recording order. */
+function step_lines_in(array $events, string $file): array {
+    $lines = [];
+    foreach ($events as $e) {
+        if (($e['type'] ?? '') === 'step' && basename((string) ($e['file'] ?? '')) === $file) {
+            $lines[] = $e['line'];
+        }
+    }
+    return $lines;
+}
+
+/**
+ * Write `$files` (name => source) under a temp directory, run `main.php`
+ * plain, then run the instrumented tree with the runtime, and return
+ * [plain rc, plain out, inst rc, inst out, events, instrumented main source].
+ * Extra files (helpers for include/require) are instrumented too.
+ */
+function run_plain_and_instrumented(CodeTracerInstrumenter $instrumenter, array $files, string $phpFlags = ''): array {
+    $dir = sys_get_temp_dir() . '/ct_same_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    mkdir("$dir/plain", 0755, true);
+    mkdir("$dir/inst", 0755, true);
+    mkdir("$dir/traces", 0755, true);
+    foreach ($files as $name => $source) {
+        $plainPath = "$dir/plain/$name";
+        $instPath = "$dir/inst/$name";
+        if (!is_dir(dirname($plainPath))) mkdir(dirname($plainPath), 0755, true);
+        if (!is_dir(dirname($instPath))) mkdir(dirname($instPath), 0755, true);
+        file_put_contents($plainPath, $source);
+        file_put_contents($instPath, $instrumenter->instrumentSource($source, $instPath));
+    }
+    [$plainRc, $plainOut] = run_php_file("$dir/plain/main.php", $phpFlags);
+    $runtimePath = realpath(__DIR__ . '/../src/ct_runtime.php');
+    [$instRc, $instOut] = run_php_file(
+        "$dir/inst/main.php",
+        $phpFlags . ' -d auto_prepend_file=' . escapeshellarg($runtimePath),
+        'CODETRACER_ENABLED=1 CODETRACER_TRACE_DIR=' . escapeshellarg("$dir/traces") . ' '
+    );
+    $events = [];
+    $eventsFile = "$dir/traces/trace_events.jsonl";
+    if (file_exists($eventsFile)) {
+        foreach (file($eventsFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line) {
+            $events[] = json_decode($line, true);
+        }
+    }
+    $instMain = (string) file_get_contents("$dir/inst/main.php");
+    exec('rm -rf ' . escapeshellarg($dir));
+    return [$plainRc, $plainOut, $instRc, $instOut, $events, $instMain];
+}
+
+echo "\ntest_same_behaviour_and_steps_for_every_statement:\n";
+// Each program is run plain and instrumented.  Output and status must match,
+// and the recorded step lines must be the statement-starting lines listed.
+$sameBehaviour = [
+    'function call' => [
+        'files' => ['main.php' => "<?php\nfunction f() {\n    return 1;\n}\nf();\necho f();\n"],
+        'steps' => [2, 5, 3, 6, 3],
+        'calls' => ['call:f@1', 'return@1', 'call:f@1', 'return@1'],
+    ],
+    'static call' => [
+        'files' => ['main.php' => "<?php\nclass Foo {\n    public static function bar() {\n        return 2;\n    }\n}\nFoo::bar();\necho Foo::bar();\n"],
+        'steps' => [2, 7, 4, 8, 4],
+        'calls' => ['call:bar@1', 'return@1', 'call:bar@1', 'return@1'],
+    ],
+    'new without parentheses' => [
+        'files' => ['main.php' => "<?php\nclass X {\n    public function __construct() {\n        echo \"n\";\n    }\n}\nnew X;\n"],
+        'steps' => [2, 7, 4],
+        'calls' => ['call:__construct@1', 'return@1'],
+    ],
+    'include and require' => [
+        'files' => [
+            'main.php' => "<?php\ninclude __DIR__ . '/inc.php';\nrequire __DIR__ . '/req.php';\necho inc_val(), req_val();\n",
+            'inc.php' => "<?php\nfunction inc_val() {\n    return \"I\";\n}\n",
+            'req.php' => "<?php\nfunction req_val() {\n    return \"R\";\n}\n",
+        ],
+        'steps' => [2, 3, 4],
+        'calls' => ['call:inc_val@1', 'return@1', 'call:req_val@1', 'return@1'],
+    ],
+    'unset global static' => [
+        'files' => ['main.php' => "<?php\nfunction bump() {\n    global \$g;\n    static \$n = 0;\n    \$n++;\n    \$g = \$n;\n}\n\$g = 0;\nbump();\nunset(\$g);\necho isset(\$g) ? \"y\" : \"n\";\n"],
+        'steps' => [2, 8, 9, 3, 4, 5, 6, 10, 11],
+        'calls' => ['call:bump@1', 'return@1'],
+    ],
+    'match exit yield do break continue' => [
+        'files' => ['main.php' => "<?php\nfunction gen() {\n    yield 1;\n    yield 2;\n}\nforeach (gen() as \$v) {\n    echo \$v;\n}\n\$i = 0;\ndo {\n    \$i++;\n    if (\$i === 1) continue;\n    break;\n} while (\$i < 3);\necho \$i;\nmatch (\$i) {\n    2 => \"m\",\n    default => \"x\",\n};\nif (false) exit(1);\necho \"e\";\n"],
+        'steps' => [2, 6, 3, 7, 4, 7, 9, 10, 11, 12, 11, 12, 13, 15, 16, 20, 21],
+        'calls' => ['call:gen@1', 'return@1'],
+    ],
+    'literal paren increment qualified' => [
+        'files' => ['main.php' => "<?php\nnamespace Name {\n    function f() {\n        return 5;\n    }\n}\nnamespace {\n    function f() {\n        return 4;\n    }\n    1;\n    (\"x\");\n    \$i = 0;\n    ++\$i;\n    --\$i;\n    echo \$i;\n    echo \\Name\\f();\n}\n"],
+        'steps' => [3, 8, 11, 12, 13, 14, 15, 16, 17, 4],
+        'calls' => ['call:Name\f@1', 'return@1'],
+    ],
+    'arrow function' => [
+        'files' => ['main.php' => "<?php\n\$f = fn(\$x) => \$x * 2;\necho \$f(3);\n"],
+        'steps' => [2, 3],
+        'calls' => 'anon',
+    ],
+    'arrow by reference' => [
+        'files' => ['main.php' => "<?php\nclass Box {\n    public \$v = 1;\n    public function ref() {\n        return fn &() => \$this->v;\n    }\n}\n\$b = new Box();\n\$f = \$b->ref();\n\$r = &\$f();\n\$r = 9;\necho \$b->v;\n"],
+        'steps' => [2, 8, 9, 5, 10, 11, 12],
+        'calls' => [
+            'call:ref@1', 'return@1',
+            'call:{closure}@1', 'return@1',
+        ],
+    ],
+    'arrow captures this' => [
+        'files' => ['main.php' => "<?php\nclass C {\n    public \$n = 4;\n    public function get() {\n        return fn() => \$this->n;\n    }\n}\necho (new C())->get()();\n"],
+        'steps' => [2, 8, 5],
+        'calls' => [
+            'call:get@1', 'return@1',
+            'call:{closure}@1', 'return@1',
+        ],
+    ],
+    'nested arrows and argument list' => [
+        'files' => ['main.php' => "<?php\nfunction apply(\$f, \$x) {\n    return \$f(\$x);\n}\n\$add = fn(\$x) => fn(\$y) => \$x + \$y;\necho apply(\$add(2), 3);\n"],
+        'steps' => [2, 5, 6, 3],
+        'calls' => 'anon-nested',
+    ],
+    'forbidden insertion sites' => [
+        'files' => ['main.php' => "<?php\ndeclare(strict_types=1);\nnamespace N;\nuse function strlen;\nstart:\nif (true)\n    echo \"a\";\nelse\n    echo \"b\";\nif (true):\n    echo \"c\";\nendif;\nclass K {\n    public function m() {\n        return strlen(\"xy\");\n    }\n}\necho (new K())->m();\n"],
+        'steps' => [6, 10, 11, 13, 18, 15],
+        'calls' => ['call:m@1', 'return@1'],
+        'flags' => '-d ' . escapeshellarg('error_reporting=E_ALL&~E_DEPRECATED'),
+    ],
+];
+
+foreach ($sameBehaviour as $name => $case) {
+    $flags = $case['flags'] ?? '';
+    [$plainRc, $plainOut, $instRc, $instOut, $events, $instMain] = run_plain_and_instrumented(
+        $instrumenter, $case['files'], $flags
+    );
+    assert_same($plainRc, $instRc, "$name: instrumented status matches plain ($plainOut / $instOut)");
+    assert_same($plainOut, $instOut, "$name: instrumented output matches plain");
+    assert_true($plainRc === 0, "$name: plain program succeeded ($plainOut)");
+    assert_same($case['steps'], step_lines_in($events, 'main.php'), "$name: step lines");
+    $shape = call_return_shape_anon($events);
+    if ($case['calls'] === 'anon') {
+        assert_same(['call:{closure}@1', 'return@1'], $shape, "$name: arrow records call and one return");
+    } elseif ($case['calls'] === 'anon-nested') {
+        assert_same([
+            'call:{closure}@1', 'return@1',
+            'call:apply@1',
+              'call:{closure}@2', 'return@2',
+            'return@1',
+        ], $shape, "$name: nested arrows and apply each return once");
+    } elseif (is_array($case['calls']) && str_contains(implode(' ', $case['calls']), '{closure}')) {
+        assert_same($case['calls'], $shape, "$name: call/return shape");
+    } else {
+        assert_same($case['calls'], call_return_shape($events), "$name: call/return shape");
+    }
+    $lintOut = [];
+    $lintRc = 0;
+    $tmp = tempnam(sys_get_temp_dir(), 'ct_lint_');
+    file_put_contents($tmp, $instMain);
+    exec('php -l ' . escapeshellarg($tmp) . ' 2>&1', $lintOut, $lintRc);
+    unlink($tmp);
+    assert_true($lintRc === 0, "$name: instrumented main is valid PHP (" . implode(' ', $lintOut) . ")");
+}
+echo "  PASS\n";
+
+echo "\ntest_cli_read_and_write_failures_are_errors:\n";
+// A missing input, an unreadable file and an unwritable output are named on
+// stderr, any other file is still instrumented, and the status is not 0.
+$cli = realpath(__DIR__ . '/../src/instrumenter.php');
+$base = sys_get_temp_dir() . '/ct_inst_fail_' . getmypid();
+rm_tree($base);
+mkdir("$base/in", 0755, true);
+file_put_contents("$base/in/good.php", "<?php\necho 1;\n");
+file_put_contents("$base/in/bad.php", "<?php\necho 2;\n");
+chmod("$base/in/bad.php", 0000);
+
+$output = [];
+exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/missing.php") . ' 2>/tmp/ct_cli_stderr_' . getmypid(),
+    $output, $exitCode);
+$stderr = (string) @file_get_contents('/tmp/ct_cli_stderr_' . getmypid());
+assert_true($exitCode !== 0, "missing file: status is not 0 (got $exitCode)");
+assert_true(str_contains($stderr, 'missing.php'), "missing file: named on stderr ($stderr)");
+assert_same('', implode('', $output), "missing file: no instrumented source on stdout");
+
+$output = [];
+exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/in") . ' --output ' . escapeshellarg("$base/out")
+    . ' 2>/tmp/ct_cli_stderr_' . getmypid(), $output, $exitCode);
+$stderr = (string) @file_get_contents('/tmp/ct_cli_stderr_' . getmypid());
+assert_true($exitCode !== 0, "unreadable file: status is not 0 (got $exitCode)");
+assert_true(str_contains($stderr, 'bad.php'), "unreadable file: named on stderr ($stderr)");
+assert_true(is_file("$base/out/good.php"), "unreadable file: the readable file is still instrumented");
+assert_contains('__ct_step(', (string) @file_get_contents("$base/out/good.php"),
+    "unreadable file: good.php was instrumented");
+
+chmod("$base/in/bad.php", 0644);
+rm_tree("$base/out");
+mkdir("$base/out", 0755, true);
+chmod("$base/out", 0555);
+$output = [];
+exec('php ' . escapeshellarg($cli) . ' ' . escapeshellarg("$base/in") . ' --output ' . escapeshellarg("$base/out")
+    . ' 2>/tmp/ct_cli_stderr_' . getmypid(), $output, $exitCode);
+$stderr = (string) @file_get_contents('/tmp/ct_cli_stderr_' . getmypid());
+$stdout = implode("\n", $output);
+assert_true($exitCode !== 0, "unwritable folder: status is not 0 (got $exitCode, stdout $stdout)");
+assert_true(str_contains($stderr, 'good.php') || str_contains($stderr, 'bad.php') || str_contains($stderr, "$base/out"),
+    "unwritable folder: a path is named on stderr ($stderr)");
+assert_true(!str_contains($stdout, 'Instrumented 2 PHP files'),
+    "unwritable folder: does not report success ($stdout)");
+chmod("$base/out", 0755);
+@unlink('/tmp/ct_cli_stderr_' . getmypid());
 rm_tree($base);
 echo "  PASS\n";
 

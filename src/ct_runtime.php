@@ -114,6 +114,24 @@ function __ct_return_value($value) {
     return $value;
 }
 
+/**
+ * Record an arrow function's `call` and return true so the instrumented
+ * body can sit in a ternary / argument list without changing the value.
+ */
+function __ct_arrow_enter(string $func, string $file, int $line): bool {
+    __ct_call($func, $file, $line);
+    return true;
+}
+
+/**
+ * Record an arrow function's `return` and pass `$value` through by reference.
+ * Used for `fn &()` so the caller still receives the variable itself.
+ */
+function &__ct_arrow_return_ref(bool $_, &$value) {
+    __ct_return();
+    return $value;
+}
+
 function __ct_var(string $name, $value): void {
     __CodeTracerRuntime::getInstance()->var($name, $value);
 }
