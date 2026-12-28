@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -145,6 +146,19 @@ static ct_worker_state *ct_state = NULL;  /* pemalloc'd in PHP_MINIT */
 /* Maximum length for serialized string values */
 #define MAX_VALUE_REPR_LEN 1024
 
+/* Prepared text is at most a bytes literal of the kept prefix, plus `...`
+ * and a NUL.  Callers keep this on the stack so recording a value does not
+ * touch the recorded program's memory limit. */
+#define CT_PREPARED_STRING_CAP (4 * MAX_VALUE_REPR_LEN + 8)
+
+/* Why the last ct_worker_open() failed; empty when it succeeded. */
+static char ct_open_error[512];
+
+/* Incomplete UTF-8 at the end of a stdout write, held for the next write.
+ * At most three bytes: a four-byte character is complete or invalid. */
+static unsigned char ct_stdout_hold[3];
+static size_t ct_stdout_hold_len = 0;
+
 /* --------------------------------------------------------------------------
  * Small helpers over the persistent state
  * -------------------------------------------------------------------------- */
@@ -229,6 +243,295 @@ static void ct_clear_extra_metadata(ct_worker_state *st)
     st->extra_count = 0;
 }
 
+/* Length of the UTF-8 character at `s[i]`, or 0 when those bytes are not one
+ * well-formed character.  A NUL is valid UTF-8; a lone 0xFF is not. */
+static size_t ct_utf8_char_len(const unsigned char *s, size_t len, size_t i)
+{
+    unsigned char c;
+    size_t need, j;
+    if (i >= len) return 0;
+    c = s[i];
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) need = 2;
+    else if ((c & 0xF0) == 0xE0) need = 3;
+    else if ((c & 0xF8) == 0xF0) need = 4;
+    else return 0;
+    if (i + need > len) return 0;
+    for (j = 1; j < need; j++) {
+        if ((s[i + j] & 0xC0) != 0x80) return 0;
+    }
+    /* Overlong encodings, UTF-16 surrogates, and code points above
+     * U+10FFFF are not UTF-8. */
+    if (need == 2 && c < 0xC2) return 0;
+    if (need == 3 && c == 0xE0 && s[i + 1] < 0xA0) return 0;
+    if (need == 3 && c == 0xED && s[i + 1] >= 0xA0) return 0;
+    if (need == 4 && c == 0xF0 && s[i + 1] < 0x90) return 0;
+    if (need == 4 && c == 0xF4 && s[i + 1] >= 0x90) return 0;
+    if (need == 4 && c > 0xF4) return 0;
+    return need;
+}
+
+/*
+ * Decide how to keep `len` bytes of `s`.  Only the prefix that can be kept
+ * is examined: at most MAX_VALUE_REPR_LEN bytes, plus the rest of a character
+ * that the limit cuts.  Bytes past that prefix are not read.  `*text` is 1
+ * when that prefix is well-formed UTF-8.  `*keep` is the kept length, on a
+ * character boundary when the prefix is text.
+ */
+static void ct_string_keep(const unsigned char *s, size_t len,
+                           int *text, size_t *keep, int *clipped)
+{
+    size_t i = 0;
+    *text = 1;
+    *clipped = 0;
+    while (i < len) {
+        size_t need = ct_utf8_char_len(s, len, i);
+        if (need == 0) {
+            *text = 0;
+            break;
+        }
+        if (i + need > MAX_VALUE_REPR_LEN) {
+            /* The limit cuts this character: keep what fits, and do not
+             * look at the bytes after it. */
+            break;
+        }
+        i += need;
+        if (i == MAX_VALUE_REPR_LEN) break;
+    }
+    if (*text) {
+        *keep = i;
+        *clipped = *keep < len;
+    } else {
+        *keep = len > MAX_VALUE_REPR_LEN ? MAX_VALUE_REPR_LEN : len;
+        *clipped = *keep < len;
+    }
+}
+
+/*
+ * Render bytes that are not text the way the Python recorder does: `str()` of
+ * a `bytes` object, `b'\xff\xfe'`.  The result is ASCII, so `ct-print --full`
+ * can put it in JSON.  `out` must hold 4 * len + 4 bytes.
+ */
+static size_t ct_bytes_repr(const unsigned char *s, size_t len, char *out)
+{
+    size_t n = 0, i;
+    out[n++] = 'b';
+    out[n++] = '\'';
+    for (i = 0; i < len; i++) {
+        unsigned char c = s[i];
+        if (c == '\\' || c == '\'') {
+            out[n++] = '\\';
+            out[n++] = (char)c;
+        } else if (c == '\t') {
+            out[n++] = '\\';
+            out[n++] = 't';
+        } else if (c == '\n') {
+            out[n++] = '\\';
+            out[n++] = 'n';
+        } else if (c == '\r') {
+            out[n++] = '\\';
+            out[n++] = 'r';
+        } else if (c >= 0x20 && c < 0x7F) {
+            out[n++] = (char)c;
+        } else {
+            static const char hex[] = "0123456789abcdef";
+            out[n++] = '\\';
+            out[n++] = 'x';
+            out[n++] = hex[c >> 4];
+            out[n++] = hex[c & 0x0F];
+        }
+    }
+    out[n++] = '\'';
+    return n;
+}
+
+/*
+ * Prepare a PHP string for the writer.  Valid UTF-8 is kept as its bytes,
+ * including NULs; anything else is written as a bytes literal.  A value
+ * longer than MAX_VALUE_REPR_LEN is clipped (on a character boundary when
+ * it is text) and `...` is appended.  Writes into `out`, which must hold
+ * CT_PREPARED_STRING_CAP bytes, and returns the length.  `out` is always
+ * NUL-terminated.
+ *
+ * `cstring` is set when the writer will read `out` as a C string.  A kept
+ * text prefix that contains a NUL is then written as a bytes literal so the
+ * bytes after the NUL are not lost.
+ */
+static size_t ct_prepare_string(const char *str, size_t len, char *out,
+                                size_t out_cap, int cstring)
+{
+    const unsigned char *bytes = (const unsigned char *)str;
+    int text = 0, clipped = 0;
+    size_t keep = 0;
+    size_t n;
+
+    (void)out_cap;
+    ct_string_keep(bytes, len, &text, &keep, &clipped);
+    if (cstring && text && memchr(bytes, '\0', keep) != NULL) {
+        text = 0;
+        keep = len > MAX_VALUE_REPR_LEN ? MAX_VALUE_REPR_LEN : len;
+        clipped = keep < len;
+    }
+    if (text) {
+        memcpy(out, str, keep);
+        n = keep;
+    } else {
+        n = ct_bytes_repr(bytes, keep, out);
+    }
+    if (clipped) {
+        out[n++] = '.';
+        out[n++] = '.';
+        out[n++] = '.';
+    }
+    out[n] = '\0';
+    return n;
+}
+
+/* Record a Raw value whose payload may contain NULs.  The C-string entry
+ * points stop at the first NUL; the encoder takes a pointer and a length. */
+static void ct_register_raw_n(TraceWriterHandle *writer, const char *name,
+                              const char *repr, size_t repr_len,
+                              int type_kind, const char *type_name, int is_return)
+{
+    size_t type_id = trace_writer_ensure_type_id(writer, type_kind, type_name);
+    value_encoder_t enc = ct_value_encoder_new();
+    const uint8_t *cbor = NULL;
+    size_t cbor_len = 0;
+
+    if (enc && ct_value_write_raw(enc, (const uint8_t *)repr, repr_len, type_id) == 0) {
+        cbor = ct_value_get_bytes(enc, &cbor_len);
+    }
+    if (cbor && cbor_len > 0) {
+        if (is_return) {
+            trace_writer_register_return_cbor(writer, cbor, cbor_len);
+        } else {
+            trace_writer_register_variable_cbor(writer, name, cbor, cbor_len);
+        }
+    } else if (is_return) {
+        trace_writer_register_return(writer);
+    }
+    if (enc) ct_value_encoder_free(enc);
+}
+
+static void ct_register_php_string(TraceWriterHandle *writer, const char *name,
+                                   zval *val, int is_return)
+{
+    char repr[CT_PREPARED_STRING_CAP];
+    size_t repr_len = ct_prepare_string(Z_STRVAL_P(val), Z_STRLEN_P(val),
+                                        repr, sizeof(repr), 0);
+    ct_register_raw_n(writer, name, repr, repr_len, TK_STRING, "string", is_return);
+}
+
+/* Whether `len` bytes of `s` are well-formed UTF-8.  The whole span is
+ * examined: stdout and exception messages are recorded whole. */
+static int ct_utf8_is_text(const unsigned char *s, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        size_t need = ct_utf8_char_len(s, len, i);
+        if (need == 0) return 0;
+        i += need;
+    }
+    return 1;
+}
+
+/*
+ * Length of a trailing incomplete UTF-8 prefix, or 0 when the end is a
+ * complete character or is already invalid.  An incomplete prefix is held
+ * for the next write so a character split across two writes is not turned
+ * into a bytes literal.
+ */
+static size_t ct_utf8_incomplete_tail(const unsigned char *s, size_t len)
+{
+    size_t cont = 0;
+    size_t lead;
+    unsigned char c, c1;
+    size_t need;
+
+    if (len == 0) return 0;
+    while (cont < 3 && cont < len && (s[len - 1 - cont] & 0xC0) == 0x80) {
+        cont++;
+    }
+    if (cont == len) return 0;
+    lead = len - 1 - cont;
+    c = s[lead];
+    if (c < 0x80) return 0;
+    if ((c & 0xE0) == 0xC0) need = 2;
+    else if ((c & 0xF0) == 0xE0) need = 3;
+    else if ((c & 0xF8) == 0xF0) need = 4;
+    else return 0;
+    if (cont + 1 >= need) return 0;
+    if (need == 2 && c < 0xC2) return 0;
+    if (need == 4 && c > 0xF4) return 0;
+    if (cont >= 1) {
+        c1 = s[lead + 1];
+        if (need == 3 && c == 0xE0 && c1 < 0xA0) return 0;
+        if (need == 3 && c == 0xED && c1 >= 0xA0) return 0;
+        if (need == 4 && c == 0xF0 && c1 < 0x90) return 0;
+        if (need == 4 && c == 0xF4 && c1 >= 0x90) return 0;
+    }
+    return cont + 1;
+}
+
+/*
+ * Prepare bytes with no length clip.  Valid UTF-8 is kept, including NULs;
+ * anything else is a bytes literal.  A C-string caller writes a kept NUL as
+ * a bytes literal so the rest is not lost.  The result is malloc'd, outside
+ * PHP's memory limit, and must be freed by the caller.  NULL on failure.
+ */
+static char *ct_prepare_unbounded(const char *str, size_t len, size_t *out_len,
+                                  int cstring)
+{
+    const unsigned char *bytes = (const unsigned char *)str;
+    int text = ct_utf8_is_text(bytes, len);
+    size_t n;
+    char *out;
+
+    if (cstring && text && len > 0 && memchr(bytes, '\0', len) != NULL) {
+        text = 0;
+    }
+    if (text) {
+        out = (char *)malloc(len + 1);
+        if (!out) return NULL;
+        if (len > 0) memcpy(out, str, len);
+        n = len;
+    } else {
+        if (len > (SIZE_MAX - 4) / 4) return NULL;
+        out = (char *)malloc(4 * len + 4);
+        if (!out) return NULL;
+        n = ct_bytes_repr(bytes, len, out);
+    }
+    out[n] = '\0';
+    *out_len = n;
+    return out;
+}
+
+/* Record one stdout chunk after preparation.  `content` is a C string. */
+static void ct_record_stdout(const char *str, size_t len)
+{
+    char *prepared;
+    size_t prepared_len = 0;
+
+    if (!trace_writer || len == 0) return;
+    prepared = ct_prepare_unbounded(str, len, &prepared_len, 1);
+    if (!prepared) return;
+    trace_writer_register_special_event(
+        trace_writer, ELK_WRITE, "stdout", prepared);
+    free(prepared);
+}
+
+/* Write any held incomplete bytes and clear the hold. */
+static void ct_flush_stdout_hold(void)
+{
+    if (ct_stdout_hold_len == 0) return;
+    if (tracing_enabled && !in_io_hook && trace_writer) {
+        in_io_hook = 1;
+        ct_record_stdout((const char *)ct_stdout_hold, ct_stdout_hold_len);
+        in_io_hook = 0;
+    }
+    ct_stdout_hold_len = 0;
+}
+
 /* Serialize a zval into a trace variable record.  A reference (a by-ref
  * parameter, a `global` or `static` binding, a by-ref closure capture) is
  * recorded as the value it refers to. */
@@ -256,23 +559,9 @@ static void serialize_zval(TraceWriterHandle *writer, const char *name, zval *va
         trace_writer_register_variable_raw(writer, name, buf, TK_FLOAT, "float");
         break;
     }
-    case IS_STRING: {
-        const char *str = Z_STRVAL_P(val);
-        size_t len = Z_STRLEN_P(val);
-        if (len <= MAX_VALUE_REPR_LEN) {
-            trace_writer_register_variable_raw(writer, name, str, TK_STRING, "string");
-        } else {
-            /* Truncate long strings */
-            char buf[MAX_VALUE_REPR_LEN + 4];
-            memcpy(buf, str, MAX_VALUE_REPR_LEN);
-            buf[MAX_VALUE_REPR_LEN] = '.';
-            buf[MAX_VALUE_REPR_LEN + 1] = '.';
-            buf[MAX_VALUE_REPR_LEN + 2] = '.';
-            buf[MAX_VALUE_REPR_LEN + 3] = '\0';
-            trace_writer_register_variable_raw(writer, name, buf, TK_STRING, "string");
-        }
+    case IS_STRING:
+        ct_register_php_string(writer, name, val, 0);
         break;
-    }
     case IS_ARRAY: {
         char buf[64];
         snprintf(buf, sizeof(buf), "Array(%d)", zend_hash_num_elements(Z_ARRVAL_P(val)));
@@ -323,22 +612,9 @@ static void serialize_return_zval(TraceWriterHandle *writer, zval *val)
         trace_writer_register_return_raw(writer, buf, TK_FLOAT, "float");
         break;
     }
-    case IS_STRING: {
-        const char *str = Z_STRVAL_P(val);
-        size_t len = Z_STRLEN_P(val);
-        if (len <= MAX_VALUE_REPR_LEN) {
-            trace_writer_register_return_raw(writer, str, TK_STRING, "string");
-        } else {
-            char buf[MAX_VALUE_REPR_LEN + 4];
-            memcpy(buf, str, MAX_VALUE_REPR_LEN);
-            buf[MAX_VALUE_REPR_LEN] = '.';
-            buf[MAX_VALUE_REPR_LEN + 1] = '.';
-            buf[MAX_VALUE_REPR_LEN + 2] = '.';
-            buf[MAX_VALUE_REPR_LEN + 3] = '\0';
-            trace_writer_register_return_raw(writer, buf, TK_STRING, "string");
-        }
+    case IS_STRING:
+        ct_register_php_string(writer, NULL, val, 1);
         break;
-    }
     case IS_ARRAY: {
         char buf[64];
         snprintf(buf, sizeof(buf), "Array(%d)", zend_hash_num_elements(Z_ARRVAL_P(val)));
@@ -392,18 +668,41 @@ static size_t codetracer_sapi_ub_write(const char *str, size_t str_length)
         ct_state->response_bytes += (uint64_t)str_length;
     }
     if (tracing_enabled && !in_io_hook && trace_writer && str && str_length > 0) {
+        const unsigned char *bytes = (const unsigned char *)str;
+        size_t total = ct_stdout_hold_len + str_length;
+        char *combined = NULL;
+        const char *chunk = str;
+        size_t chunk_len = str_length;
+        size_t tail;
+
         in_io_hook = 1;
-        /* Copy to a NUL-terminated buffer because the FFI takes a
-         * C string.  `register_special_event` treats `content` as
-         * opaque text, so this preserves the bytes verbatim. */
-        char *buf = (char *)emalloc(str_length + 1);
-        if (buf) {
-            memcpy(buf, str, str_length);
-            buf[str_length] = '\0';
-            trace_writer_register_special_event(
-                trace_writer, ELK_WRITE, "stdout", buf);
-            efree(buf);
+        if (ct_stdout_hold_len > 0) {
+            combined = (char *)malloc(total);
+            if (combined) {
+                memcpy(combined, ct_stdout_hold, ct_stdout_hold_len);
+                memcpy(combined + ct_stdout_hold_len, str, str_length);
+                chunk = combined;
+                chunk_len = total;
+                bytes = (const unsigned char *)combined;
+            } else {
+                /* Could not join the held prefix: write it now so it is
+                 * not lost, then record this write on its own. */
+                ct_record_stdout((const char *)ct_stdout_hold, ct_stdout_hold_len);
+                ct_stdout_hold_len = 0;
+            }
         }
+        tail = ct_utf8_incomplete_tail(bytes, chunk_len);
+        if (tail > 0 && tail <= sizeof(ct_stdout_hold)) {
+            memcpy(ct_stdout_hold, bytes + (chunk_len - tail), tail);
+            ct_stdout_hold_len = tail;
+            chunk_len -= tail;
+        } else {
+            ct_stdout_hold_len = 0;
+        }
+        if (chunk_len > 0) {
+            ct_record_stdout(chunk, chunk_len);
+        }
+        free(combined);
         in_io_hook = 0;
     }
     if (original_sapi_ub_write) {
@@ -444,6 +743,29 @@ static void ct_capture_frame_locals(zend_execute_data *execute_data)
 }
 
 /*
+ * The opcode a suspended generator is sitting on.
+ *
+ * PHP 8.4 and later leave the saved opline on the YIELD or YIELD_FROM that
+ * suspended the frame.  PHP 8.1 to 8.3 leave it on the following opcode, so
+ * the yield is the previous one.  Checking both would treat `yield yield from`
+ * as a yield-from on 8.4, and `yield from yield` as a yield-from on 8.3.
+ */
+static const zend_op *ct_suspended_op(zend_execute_data *execute_data)
+{
+    const zend_op *op;
+    const zend_op *first;
+    if (!execute_data || !execute_data->opline || !execute_data->func) return NULL;
+    op = execute_data->opline;
+    first = execute_data->func->op_array.opcodes;
+#if PHP_VERSION_ID >= 80400
+    return op;
+#else
+    if (op > first) return op - 1;
+    return op;
+#endif
+}
+
+/*
  * The line a resumed generator continues from.
  *
  * A suspended generator's saved opline is the YIELD that suspended it (or
@@ -453,16 +775,28 @@ static void ct_capture_frame_locals(zend_execute_data *execute_data)
  */
 static uint32_t ct_resume_line(zend_execute_data *execute_data, uint32_t fallback)
 {
-    const zend_op *op = execute_data->opline;
-    const zend_op *first = execute_data->func->op_array.opcodes;
-    if (!op) return fallback;
+    const zend_op *op;
+    const zend_op *first;
+    if (!execute_data || !execute_data->opline || !execute_data->func) {
+        return fallback;
+    }
+    op = execute_data->opline;
+    first = execute_data->func->op_array.opcodes;
+    /* At resumption entry PHP has already moved opline past the opcode that
+     * suspended: 8.1 to 8.3 leave it on the following opcode after the yield,
+     * and 8.4 increments it in zend_generator_resume() before execute_ex.
+     * The yield is therefore the previous opcode.  Looking at opline first
+     * reports the outer `yield from` of a `yield from yield $x`.  The value
+     * check runs after suspension, when 8.4 still sits on the yield, and
+     * uses ct_suspended_op(). */
+    if (op > first && ((op - 1)->opcode == ZEND_YIELD ||
+                       (op - 1)->opcode == ZEND_YIELD_FROM ||
+                       (op - 1)->opcode == ZEND_GENERATOR_CREATE)) {
+        return (op - 1)->lineno;
+    }
     if (op->opcode == ZEND_YIELD || op->opcode == ZEND_YIELD_FROM ||
         op->opcode == ZEND_GENERATOR_CREATE) {
         return op->lineno;
-    }
-    if (op > first && ((op - 1)->opcode == ZEND_YIELD ||
-                       (op - 1)->opcode == ZEND_GENERATOR_CREATE)) {
-        return (op - 1)->lineno;
     }
     return op->lineno;
 }
@@ -482,9 +816,11 @@ static size_t ct_exception_type_id(zend_object *ex)
                                        ZSTR_VAL(ex->ce->name));
 }
 
-/* The exception's message as an emalloc'd, NUL-terminated copy (its byte
- * length in *len).  Anything but a string message reads as empty. */
-static char *ct_exception_message(zend_object *ex, size_t *len)
+/* Prepare the exception's message with no length clip.  Anything but a
+ * string message reads as empty.  `cstring` is set when the prepared text
+ * will be passed to a C-string writer entry point.  The result is malloc'd
+ * and must be freed by the caller; NULL on allocation failure. */
+static char *ct_exception_message(zend_object *ex, size_t *len, int cstring)
 {
     zval rv, *msg;
     char *out;
@@ -493,11 +829,12 @@ static char *ct_exception_message(zend_object *ex, size_t *len)
                                 ZSTR_KNOWN(ZEND_STR_MESSAGE), 1, &rv);
     if (msg) ZVAL_DEREF(msg);
     if (msg && Z_TYPE_P(msg) == IS_STRING) {
-        *len = Z_STRLEN_P(msg);
-        out = estrndup(Z_STRVAL_P(msg), Z_STRLEN_P(msg));
+        out = ct_prepare_unbounded(Z_STRVAL_P(msg), Z_STRLEN_P(msg), len,
+                                   cstring);
     } else {
+        out = (char *)malloc(1);
+        if (out) out[0] = '\0';
         *len = 0;
-        out = estrdup("");
     }
     zval_ptr_dtor(&rv);
     return out;
@@ -505,16 +842,20 @@ static char *ct_exception_message(zend_object *ex, size_t *len)
 
 /* Close the innermost call as exiting by `ex`: its call record carries the
  * exception as ValueRecord::Error (message, typed by the exception's class)
- * and no return value. */
-static void ct_register_exception_exit(zend_object *ex)
+ * and no return value.
+ *
+ * Called from the recursive execute_ex hook.  Kept out of line so a deep
+ * call does not grow that frame by the encoder locals. */
+static zend_never_inline void ct_register_exception_exit(zend_object *ex)
 {
-    size_t len, bytes_len = 0;
-    char *msg = ct_exception_message(ex, &len);
+    size_t len = 0, bytes_len = 0;
+    char *msg = ct_exception_message(ex, &len, 0);
     size_t type_id = ct_exception_type_id(ex);
     value_encoder_t enc = ct_value_encoder_new();
     const uint8_t *bytes = NULL;
 
-    if (enc && ct_value_write_error(enc, (const uint8_t *)msg, len, type_id) == 0) {
+    if (msg && enc &&
+        ct_value_write_error(enc, (const uint8_t *)msg, len, type_id) == 0) {
         bytes = ct_value_get_bytes(enc, &bytes_len);
     }
     if (bytes && bytes_len > 0) {
@@ -527,7 +868,7 @@ static void ct_register_exception_exit(zend_object *ex)
         trace_writer_register_return(trace_writer);
     }
     if (enc) ct_value_encoder_free(enc);
-    efree(msg);
+    free(msg);
 }
 
 /*
@@ -614,8 +955,9 @@ static void codetracer_execute_ex(zend_execute_data *execute_data)
         } else if (generator && !generator->execute_data) {
             /* The frame is freed: the generator returned. */
             serialize_return_zval(trace_writer, &generator->retval);
-        } else if (generator &&
-                   generator->execute_data->opline->opcode == ZEND_YIELD_FROM) {
+        } else if (generator && generator->execute_data &&
+                   ct_suspended_op(generator->execute_data) &&
+                   ct_suspended_op(generator->execute_data)->opcode == ZEND_YIELD_FROM) {
             /* Suspended at `yield from`: the stretch handed over to its
              * delegate and yielded nothing itself.  A delegate generator's
              * values are its own stretches' returns; an array's are produced
@@ -776,16 +1118,28 @@ static void (*original_throw_exception_hook)(zend_object *ex) = NULL;
 static void ct_throw_exception_hook(zend_object *ex)
 {
     if (ex && tracing_enabled && !in_trace_hook && trace_writer && !ct_is_exit(ex)) {
-        size_t len;
+        size_t len = 0, event_len = 0;
         char *msg;
+        char *event_msg;
         size_t type_id;
         in_trace_hook = 1;
-        msg = ct_exception_message(ex, &len);
+        /* Raise and the exception exit take a pointer and a length, so they
+         * keep a NUL.  The Error event is a C string, so a kept NUL is
+         * written as a bytes literal.  Messages are recorded whole. */
+        msg = ct_exception_message(ex, &len, 0);
+        event_msg = ct_exception_message(ex, &event_len, 1);
         type_id = ct_exception_type_id(ex);
-        trace_writer_register_special_event(trace_writer, ELK_ERROR, "", msg);
-        trace_writer_register_raise(trace_writer, type_id,
-                                    (const uint8_t *)msg, len);
-        efree(msg);
+        trace_writer_register_special_event(trace_writer, ELK_ERROR, "",
+                                            event_msg ? event_msg : "");
+        if (msg) {
+            trace_writer_register_raise(trace_writer, type_id,
+                                        (const uint8_t *)msg, len);
+        } else {
+            trace_writer_register_raise(trace_writer, type_id,
+                                        (const uint8_t *)"", 0);
+        }
+        free(msg);
+        free(event_msg);
         in_trace_hook = 0;
     }
     if (original_throw_exception_hook) original_throw_exception_hook(ex);
@@ -874,7 +1228,10 @@ static void ct_worker_open(const char *program)
      * the layout `ct print --full` decodes directly. */
     trace_writer = trace_writer_new(program, FMT_CTFS);
     if (!trace_writer) {
-        ct_debug("trace_writer_new failed: %s", trace_writer_last_error());
+        const char *err = trace_writer_last_error();
+        snprintf(ct_open_error, sizeof(ct_open_error), "%s",
+                 err && err[0] ? err : "trace_writer_new failed");
+        ct_debug("trace_writer_new failed: %s", ct_open_error);
         return;
     }
 
@@ -884,8 +1241,10 @@ static void ct_worker_open(const char *program)
      * the container on close. */
     snprintf(path_buf, sizeof(path_buf), "%s/trace.bin", trace_dir);
     if (trace_writer_begin_events(trace_writer, path_buf) != 0) {
-        ct_debug("begin_events(%s) failed: %s", path_buf,
-                 trace_writer_last_error());
+        const char *err = trace_writer_last_error();
+        snprintf(ct_open_error, sizeof(ct_open_error), "%s",
+                 err && err[0] ? err : "trace_writer_begin_events failed");
+        ct_debug("begin_events(%s) failed: %s", path_buf, ct_open_error);
         trace_writer_free(trace_writer);
         trace_writer = NULL;
         return;
@@ -916,6 +1275,7 @@ static void ct_worker_open(const char *program)
 
     ct_state->owner_pid = getpid();
     ct_state->writer_ready = 1;
+    ct_open_error[0] = '\0';
     ct_debug("writer open: program=%s dir=%s", program, trace_dir);
     ct_state->next_span_id = 1;
     tracing_enabled = 1;
@@ -1735,7 +2095,20 @@ PHP_RINIT_FUNCTION(codetracer)
         ct_worker_open(program);
     }
 
-    if (!trace_writer) return SUCCESS;
+    /* The user asked for a recording.  If the writer could not be opened,
+     * refuse the same way OPcache does: a reason on stderr, request startup
+     * fails, and PHP ends the process.  There is no later request on that
+     * worker: a failed RINIT ends it, so the program does not run
+     * unrecorded. */
+    if (!trace_writer) {
+        fprintf(stderr,
+                "codetracer: refusing to record: could not open the recording: %s\n",
+                ct_open_error[0] ? ct_open_error : "the trace writer was not opened");
+        fflush(stderr);
+        tracing_enabled = 0;
+        ct_state->writer_busy = 0;
+        return FAILURE;
+    }
 
     /* Every request, not only the first: Zend resets the forwarding table at
      * each request start.  See ct_arm_shutdown_signals(). */
@@ -1743,6 +2116,7 @@ PHP_RINIT_FUNCTION(codetracer)
 
     ct_state->requests_seen++;
     tracing_enabled = 1;
+    ct_stdout_hold_len = 0;
 
     /* Have the compiler mark every statement with ZEND_EXT_STMT, which is
      * where ct_ext_stmt_handler() takes a step.  Set per request, before the
@@ -1765,6 +2139,9 @@ PHP_RINIT_FUNCTION(codetracer)
 /* Request shutdown — settle this request's span.  The writer STAYS OPEN. */
 PHP_RSHUTDOWN_FUNCTION(codetracer)
 {
+    /* Incomplete UTF-8 held from the last stdout write belongs to this
+     * request: write it before the span is settled. */
+    ct_flush_stdout_hold();
     if (trace_writer && ct_state && ct_state->writer_ready) {
         ct_span_settle();
     }
