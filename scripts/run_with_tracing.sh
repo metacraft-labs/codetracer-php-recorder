@@ -30,7 +30,7 @@ export LD_LIBRARY_PATH="$TRACE_FORMAT_NIM_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PAT
 
 mkdir -p "$CODETRACER_OUTPUT_DIR"
 
-if ! php -d "extension=$EXT_PATH" -r 'exit(extension_loaded("codetracer") ? 0 : 1);'; then
+if ! CODETRACER_ENABLED=0 php -d "extension=$EXT_PATH" -r 'exit(extension_loaded("codetracer") ? 0 : 1);'; then
     echo "Error: the codetracer extension failed to load" >&2
     exit 1
 fi
