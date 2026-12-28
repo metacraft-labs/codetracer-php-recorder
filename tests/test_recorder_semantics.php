@@ -315,6 +315,112 @@ foreach ($proj['Return'] ?? [] as $r) {
 ct_assert_eq(['Error', "b'ab\\x00cd\\xff'"], ct_value_brief($shoutExit),
     'event_bytes: the exception exit carries the prepared message');
 
+echo "\n-- program output and exception messages are recorded whole\n";
+// Values of variables stay clipped at 1024 bytes.  stdout and exception
+// messages do not: a 5000-byte echo and a 3000-byte message must come
+// back from the decoded recording as those whole strings.  A missing
+// recording, a missing Write / Error / Raise / exception-exit, or a
+// clipped `...` all fail these comparisons.
+[$proj, $doc, $rec] = ct_record_source('whole_output', <<<'PHP'
+<?php
+echo str_repeat("x", 5000);
+PHP);
+ct_assert_eq(0, $rec['status'], 'whole_output: the program ran');
+ct_assert_eq(str_repeat('x', 5000), $rec['stdout'],
+    'whole_output: the program printed 5000 bytes');
+$writes = [];
+foreach (($proj['Event'] ?? []) as $ev) {
+    if (($ev['kind'] ?? null) === 0 && ($ev['metadata'] ?? null) === 'stdout') {
+        $writes[] = $ev['content'];
+    }
+}
+ct_assert_true($writes !== [],
+    'whole_output: the recording has a stdout Write event',
+    'events=' . json_encode($proj['Event'] ?? []));
+ct_assert_eq(str_repeat('x', 5000), implode('', $writes),
+    'whole_output: decoded stdout is the whole 5000-byte text');
+
+[$proj, $doc, $rec] = ct_record_source('whole_exception', <<<'PHP'
+<?php
+function shout(): void {
+    throw new RuntimeException(str_repeat("m", 3000));
+}
+try { shout(); } catch (RuntimeException $e) { }
+PHP);
+ct_assert_eq(0, $rec['status'], 'whole_exception: the program ran');
+$wantMsg = str_repeat('m', 3000);
+$errEvents = [];
+foreach (($proj['Event'] ?? []) as $ev) {
+    if (($ev['kind'] ?? null) === 11) $errEvents[] = $ev['content'];
+}
+ct_assert_eq([$wantMsg], $errEvents,
+    'whole_exception: the Error event is the whole 3000-byte message');
+ct_assert_eq([['RuntimeException', $wantMsg]],
+    array_map(fn($r) => [$r['type'], $r['message']], $proj['Raise'] ?? []),
+    'whole_exception: the Raise message is the whole 3000-byte message');
+$shoutExit = null;
+foreach ($proj['Return'] ?? [] as $r) {
+    if ($r['function'] === 'shout') $shoutExit = $r['exception'];
+}
+ct_assert_true($shoutExit !== null,
+    'whole_exception: shout() has an exception exit',
+    'returns=' . json_encode($proj['Return'] ?? []));
+ct_assert_eq(['Error', $wantMsg], ct_value_brief($shoutExit),
+    'whole_exception: the exception exit carries the whole 3000-byte message');
+
+echo "\n-- a two-byte character split between two writes is recorded as that character\n";
+// `readfile()` can hand ub_write the first byte of a UTF-8 character and
+// then the rest.  Each piece on its own is not text; together they are.
+// The decoded stdout must be the whole character, not two bytes literals.
+[$proj, $doc, $rec] = ct_record_source('split_utf8', <<<'PHP'
+<?php
+echo "\xC3";
+echo "\xA9";
+PHP);
+ct_assert_eq(0, $rec['status'], 'split_utf8: the program ran');
+ct_assert_eq("\xC3\xA9", $rec['stdout'],
+    'split_utf8: the program printed the two-byte character');
+$writes = [];
+foreach (($proj['Event'] ?? []) as $ev) {
+    if (($ev['kind'] ?? null) === 0 && ($ev['metadata'] ?? null) === 'stdout') {
+        $writes[] = $ev['content'];
+    }
+}
+ct_assert_true($writes !== [],
+    'split_utf8: the recording has a stdout Write event',
+    'events=' . json_encode($proj['Event'] ?? []));
+ct_assert_eq("\xC3\xA9", implode('', $writes),
+    'split_utf8: decoded stdout is the whole two-byte character');
+foreach ($writes as $piece) {
+    ct_assert_true(!is_string($piece) || !str_starts_with($piece, "b'"),
+        'split_utf8: a split piece is not recorded as a bytes literal',
+        'piece was: ' . json_encode($piece));
+}
+
+echo "\n-- incomplete bytes left at the last write are recorded at the end of the request\n";
+[$proj, $doc, $rec] = ct_record_source('split_utf8_tail', <<<'PHP'
+<?php
+echo "ok";
+echo "\xC3";
+PHP);
+ct_assert_eq(0, $rec['status'], 'split_utf8_tail: the program ran');
+$writes = [];
+foreach (($proj['Event'] ?? []) as $ev) {
+    if (($ev['kind'] ?? null) === 0 && ($ev['metadata'] ?? null) === 'stdout') {
+        $writes[] = $ev['content'];
+    }
+}
+ct_assert_true($writes !== [],
+    'split_utf8_tail: the recording has a stdout Write event',
+    'events=' . json_encode($proj['Event'] ?? []));
+$joined = implode('', $writes);
+ct_assert_true(str_starts_with($joined, 'ok'),
+    'split_utf8_tail: the complete prefix is recorded',
+    'joined was: ' . json_encode($joined));
+ct_assert_true(str_contains($joined, "\xC3") || str_contains($joined, "\\xc3"),
+    'split_utf8_tail: the leftover incomplete byte is written at the end of the request',
+    'joined was: ' . json_encode($joined));
+
 // ---------------------------------------------------------------------------
 // Exceptions
 // ---------------------------------------------------------------------------
@@ -491,6 +597,45 @@ ct_assert_eq(
     [['Raw', 'Generator {}'], ['Raw', 'Array(2)'], ['None', null], ['Raw', 'null']],
     $retsOf('g'),
     'yield_from_yield: the inner `yield $x` returns the array; the yield-from stretch yields nothing');
+
+echo "\n-- `yield from yield \$x` over several lines resumes on the inner yield\n";
+// On PHP 8.1 to 8.3 a suspended generator's opline is the following
+// opcode.  When `yield from` is the next line, looking at opline first
+// reports the outer line.  The resume step must be the inner `yield`.
+[$proj] = ct_record_source('yield_from_yield_lines', <<<'PHP'
+<?php
+function g(): Generator {
+    $x = [7, 8];
+    yield from
+        yield $x;
+}
+$gen = g();
+$got = [$gen->current()];
+$gen->send([7, 8]);
+while ($gen->valid()) {
+    $got[] = $gen->current();
+    $gen->send(null);
+}
+PHP);
+$gSteps = [];
+foreach (($proj['Step'] ?? []) as $s) {
+    if ($s['function'] === 'g') $gSteps[] = $s['line'];
+}
+ct_assert_true($gSteps !== [],
+    'yield_from_yield_lines: the generator has steps',
+    'steps=' . json_encode($proj['Step'] ?? []));
+// Line 4 is `yield from`, line 5 is `yield $x`.  The stretch that
+// resumes after the inner yield must start on line 5, not line 4.
+$resumeLines = array_values(array_filter($gSteps, fn($line) => $line === 4 || $line === 5));
+ct_assert_true(in_array(5, $resumeLines, true),
+    'yield_from_yield_lines: a resume step is on the inner yield line',
+    'g steps=' . json_encode($gSteps));
+$retsOf = fn(string $fn) => array_values(array_map(fn($r) => ct_value_brief($r['return_value']),
+    array_filter($proj['Return'], fn($r) => $r['function'] === $fn)));
+ct_assert_eq(
+    [['Raw', 'Generator {}'], ['Raw', 'Array(2)'], ['None', null], ['Raw', 'null']],
+    $retsOf('g'),
+    'yield_from_yield_lines: the inner yield still returns the array');
 
 echo "\n-- a yield whose value is unused delivers nothing\n";
 [$proj] = ct_record_source('yield_unused', <<<'PHP'
