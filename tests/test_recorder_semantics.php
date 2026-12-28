@@ -181,6 +181,63 @@ ct_assert_eq(
         ct_type_name($doc, $r['return_value'])], $proj['Return'] ?? []),
     'values: each return value as text of its type');
 
+echo "\n-- a string keeps bytes after a NUL, and a cut at 1024 does not split a character\n";
+// The writer takes a C string for register_variable_raw, so a NUL used to
+// end the recorded value.  The length-aware encoder keeps the rest.  A
+// 1024-byte cap that lands inside a UTF-8 sequence used to leave a partial
+// character; the recorded prefix now stops on a character boundary.
+[$proj, $doc] = ct_record_source('string_bytes', <<<'PHP'
+<?php
+function strings(): string {
+    $nul = "ab\0cd";
+    $utf = str_repeat("a", 1023) . "é";
+    $bin = "\xff\xfe";
+    return $nul;
+}
+$r = [strings()];
+PHP);
+$last = array_values(array_filter($proj['Step'] ?? [],
+    fn($s) => $s['function'] === 'strings' && $s['line'] === 6));
+ct_assert_eq(1, count($last), 'string_bytes: one step at the return statement');
+ct_assert_eq(
+    [
+        ['nul', ['Raw', "ab\0cd"], 'string'],
+        ['utf', ['Raw', str_repeat('a', 1023) . '...'], 'string'],
+        ['bin', ['Raw', "b'\\xff\\xfe'"], 'string'],
+    ],
+    array_map(fn($v) => [$v['name'], ct_value_brief($v['value']), ct_type_name($doc, $v['value'])],
+        $last[0]['vars'] ?? []),
+    'string_bytes: NUL kept, UTF-8 cut on a character, non-text bytes as a bytes literal');
+ct_assert_eq(
+    [['strings', ['Raw', "ab\0cd"], 'string']],
+    array_map(fn($r) => [$r['function'], ct_value_brief($r['return_value']),
+        ct_type_name($doc, $r['return_value'])], $proj['Return'] ?? []),
+    'string_bytes: the return value keeps the bytes after the NUL');
+
+echo "\n-- ct-print --full of a non-text string is valid JSON\n";
+[$proj, $doc, $rec] = ct_record_source('non_text', <<<'PHP'
+<?php
+function blob(): string {
+    $s = "\xff\xfe";
+    return $s;
+}
+$r = blob();
+PHP);
+$jsonPath = $rec['traceDir'] . '/events.json';
+$rawJson = is_file($jsonPath) ? file_get_contents($jsonPath) : '';
+ct_assert_true($rawJson !== '' && mb_check_encoding($rawJson, 'UTF-8'),
+    'non_text: ct-print --full output is valid UTF-8',
+    'events.json is missing or not UTF-8');
+$decoded = json_decode($rawJson, true);
+ct_assert_true(is_array($decoded),
+    'non_text: ct-print --full output is valid JSON',
+    'json_decode failed: ' . json_last_error_msg());
+ct_assert_eq(
+    [['blob', ['Raw', "b'\\xff\\xfe'"]]],
+    array_map(fn($r) => [$r['function'], ct_value_brief($r['return_value'])],
+        $proj['Return'] ?? []),
+    'non_text: the return value is the bytes literal the other recorders write');
+
 // ---------------------------------------------------------------------------
 // Exceptions
 // ---------------------------------------------------------------------------

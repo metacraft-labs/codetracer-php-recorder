@@ -1029,6 +1029,140 @@ ct_assert_eq([$fileCacheRefusal], ct_recorder_lines($rec['stderr']),
 ct_assert_eq('', $rec['stdout'], 'opcache.file_cache: the program does not run');
 ct_assert_eq([], ct_files_under($rec['traceDir']), 'opcache.file_cache: nothing is written');
 
+// =========================================================================
+// A recording the user asked for that cannot be opened.
+// =========================================================================
+//
+// CODETRACER_TRACE_DIR naming a file (not a directory) makes
+// trace_writer_begin_events fail.  With CODETRACER_ENABLED=1 that is a
+// refused recording, the same shape as the OPcache refusal: a reason on
+// stderr, exit status 1, the program does not run, nothing is written.
+// =========================================================================
+
+echo "\n==> recording that cannot be opened (CODETRACER_TRACE_DIR is a file)\n";
+$blockedFile = sys_get_temp_dir() . '/ct_php_trace_file_' . bin2hex(random_bytes(6));
+file_put_contents($blockedFile, "not a directory\n");
+$refuseProgram = $programs_dir . '/flow_test.php';
+foreach (['' => [], ', program named up front' => ['CODETRACER_PROGRAM' => 'flow_test']]
+         as $variant => $environment) {
+    $rec = ct_record($refuseProgram, [], $refusedRun,
+        $environment + ['CODETRACER_TRACE_DIR' => $blockedFile]);
+    ct_assert_eq(1, $rec['status'],
+        "unopened recording$variant: exit status 1");
+    ct_assert_true(ct_recorder_lines($rec['stderr']) !== [],
+        "unopened recording$variant: the refusal names a reason",
+        'stderr was: ' . $rec['stderr']);
+    ct_assert_true(
+        (bool)preg_grep('/could not open the recording/',
+            ct_recorder_lines($rec['stderr'])),
+        "unopened recording$variant: the reason is about opening the recording",
+        'recorder lines: ' . json_encode(ct_recorder_lines($rec['stderr'])));
+    ct_assert_eq('', $rec['stdout'],
+        "unopened recording$variant: the program does not run");
+}
+
+// A worker that serves several requests: each request that cannot open the
+// recording is refused, including a later one.  php -S is one worker.
+echo "\n==> php -S refuses every request when the recording cannot be opened\n";
+$serverDir = sys_get_temp_dir() . '/ct_php_refuse_server_' . bin2hex(random_bytes(6));
+mkdir($serverDir, 0755, true);
+$router = $serverDir . '/router.php';
+file_put_contents($router, "<?php echo \"ok\\n\";\n");
+$blockedServer = $serverDir . '/not-a-dir';
+file_put_contents($blockedServer, "not a directory\n");
+$port = 18000 + random_int(0, 2000);
+$serverEnv = [
+    'CODETRACER_ENABLED' => '1',
+    'CODETRACER_TRACE_DIR' => $blockedServer,
+    'LD_LIBRARY_PATH' => ct_ld_library_path(),
+    'PATH' => getenv('PATH') ?: '/usr/bin:/bin',
+    'HOME' => getenv('HOME') ?: '/tmp',
+];
+$serverProc = proc_open(
+    ['php', '-d', 'extension=' . ct_extension_path(), '-d', 'display_errors=stderr',
+     '-S', "127.0.0.1:$port", $router],
+    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+    $serverPipes, ct_repo_root(), $serverEnv);
+if (!is_resource($serverProc)) throw new RuntimeException('failed to spawn php -S');
+fclose($serverPipes[0]);
+stream_set_blocking($serverPipes[1], false);
+stream_set_blocking($serverPipes[2], false);
+$ready = false;
+for ($i = 0; $i < 50; $i++) {
+    $fp = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.1);
+    if ($fp) { fclose($fp); $ready = true; break; }
+    usleep(50000);
+}
+ct_assert_true($ready, 'php -S refuse: the server accepted a TCP connection');
+$bodies = [];
+$codes = [];
+for ($n = 1; $n <= 2; $n++) {
+    $ctx = stream_context_create(['http' => ['timeout' => 2, 'ignore_errors' => true]]);
+    $body = @file_get_contents("http://127.0.0.1:$port/", false, $ctx);
+    $bodies[] = $body === false ? '' : $body;
+    $codes[] = $http_response_header[0] ?? '';
+}
+proc_terminate($serverProc);
+fclose($serverPipes[1]);
+$serverErr = stream_get_contents($serverPipes[2]);
+fclose($serverPipes[2]);
+proc_close($serverProc);
+ct_assert_true($bodies[0] !== "ok\n",
+    'php -S refuse: the first request does not run the program',
+    'body was: ' . json_encode($bodies[0]));
+ct_assert_true($bodies[1] !== "ok\n",
+    'php -S refuse: a later request does not run the program either',
+    'body was: ' . json_encode($bodies[1]));
+ct_assert_true(str_contains($serverErr, 'codetracer:'),
+    'php -S refuse: the worker printed a recorder reason',
+    'stderr was: ' . $serverErr);
+
+// =========================================================================
+// scripts/run_with_tracing.sh loads the Nim writer the extension is linked
+// against, and exits with an error when the library or the extension does
+// not load.
+// =========================================================================
+
+echo "\n==> scripts/run_with_tracing.sh\n";
+$traceScript = ct_repo_root() . '/scripts/run_with_tracing.sh';
+$hello = sys_get_temp_dir() . '/ct_php_run_with_' . bin2hex(random_bytes(6)) . '.php';
+file_put_contents($hello, "<?php echo extension_loaded('codetracer') ? \"loaded\\n\" : \"missing\\n\";\n");
+$scriptOut = sys_get_temp_dir() . '/ct_php_run_with_out_' . bin2hex(random_bytes(6));
+mkdir($scriptOut, 0755, true);
+[$scriptStatus, $scriptStdout, $scriptStderr] = ct_boundary_run(
+    ['bash', $traceScript, $hello],
+    [
+        'PATH' => getenv('PATH') ?: '/usr/bin:/bin',
+        'HOME' => getenv('HOME') ?: '/tmp',
+        'TRACE_FORMAT_NIM_DIR' => ct_trace_format_nim_dir(),
+        'CODETRACER_OUTPUT_DIR' => $scriptOut,
+        'LD_LIBRARY_PATH' => '',
+    ]);
+ct_assert_eq(0, $scriptStatus, 'run_with_tracing: exit status 0 when the extension loads');
+ct_assert_eq("loaded\n", $scriptStdout, 'run_with_tracing: the extension is loaded');
+$scriptCts = glob($scriptOut . '/*/*.ct') ?: [];
+ct_assert_true(count($scriptCts) >= 1,
+    'run_with_tracing: this run wrote a recording',
+    'stderr was: ' . $scriptStderr);
+
+[$missingStatus, $missingStdout, $missingStderr] = ct_boundary_run(
+    ['bash', $traceScript, $hello],
+    [
+        'PATH' => getenv('PATH') ?: '/usr/bin:/bin',
+        'HOME' => getenv('HOME') ?: '/tmp',
+        'TRACE_FORMAT_NIM_DIR' => $scriptOut . '/no-such-writer',
+        'CODETRACER_OUTPUT_DIR' => $scriptOut . '/missing',
+        'LD_LIBRARY_PATH' => '',
+    ]);
+ct_assert_true($missingStatus !== 0,
+    'run_with_tracing: missing writer library ends with an error',
+    'status was ' . $missingStatus . ', stdout=' . json_encode($missingStdout));
+ct_assert_eq('', $missingStdout,
+    'run_with_tracing: the program does not run when the library is missing');
+ct_assert_true($missingStderr !== '',
+    'run_with_tracing: missing library prints a reason',
+    'stderr was empty');
+
 // ---------------------------------------------------------------------------
 // Exercise the real projection with deliberately invalid discriminants.
 // This pure-schema negative control mocks no recorder or PHP runtime.
