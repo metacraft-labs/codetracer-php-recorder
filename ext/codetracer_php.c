@@ -145,6 +145,9 @@ static ct_worker_state *ct_state = NULL;  /* pemalloc'd in PHP_MINIT */
 /* Maximum length for serialized string values */
 #define MAX_VALUE_REPR_LEN 1024
 
+/* Why the last ct_worker_open() failed; empty when it succeeded. */
+static char ct_open_error[512];
+
 /* --------------------------------------------------------------------------
  * Small helpers over the persistent state
  * -------------------------------------------------------------------------- */
@@ -229,6 +232,171 @@ static void ct_clear_extra_metadata(ct_worker_state *st)
     st->extra_count = 0;
 }
 
+/* Whether `s` is well-formed UTF-8.  A NUL is valid UTF-8; a lone 0xFF is not. */
+static int ct_utf8_valid(const unsigned char *s, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = s[i];
+        size_t need, j;
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        if ((c & 0xE0) == 0xC0) need = 2;
+        else if ((c & 0xF0) == 0xE0) need = 3;
+        else if ((c & 0xF8) == 0xF0) need = 4;
+        else return 0;
+        if (i + need > len) return 0;
+        for (j = 1; j < need; j++) {
+            if ((s[i + j] & 0xC0) != 0x80) return 0;
+        }
+        /* Overlong encodings, UTF-16 surrogates, and code points above
+         * U+10FFFF are not UTF-8. */
+        if (need == 2 && c < 0xC2) return 0;
+        if (need == 3 && c == 0xE0 && s[i + 1] < 0xA0) return 0;
+        if (need == 3 && c == 0xED && s[i + 1] >= 0xA0) return 0;
+        if (need == 4 && c == 0xF0 && s[i + 1] < 0x90) return 0;
+        if (need == 4 && c == 0xF4 && s[i + 1] >= 0x90) return 0;
+        if (need == 4 && c > 0xF4) return 0;
+        i += need;
+    }
+    return 1;
+}
+
+/* Longest prefix of a valid UTF-8 string that fits in `max` bytes without
+ * splitting a character. */
+static size_t ct_utf8_clip(const unsigned char *s, size_t len, size_t max)
+{
+    size_t i = 0;
+    if (len <= max) return len;
+    while (i < len) {
+        unsigned char c = s[i];
+        size_t need = 1;
+        if (c >= 0x80) {
+            if ((c & 0xE0) == 0xC0) need = 2;
+            else if ((c & 0xF0) == 0xE0) need = 3;
+            else if ((c & 0xF8) == 0xF0) need = 4;
+        }
+        if (i + need > max) break;
+        i += need;
+    }
+    return i;
+}
+
+/*
+ * Render bytes that are not text the way the Python recorder does: `str()` of
+ * a `bytes` object, `b'\xff\xfe'`.  The result is ASCII, so `ct-print --full`
+ * can put it in JSON.  `out` must hold 4 * len + 4 bytes.
+ */
+static size_t ct_bytes_repr(const unsigned char *s, size_t len, char *out)
+{
+    size_t n = 0, i;
+    out[n++] = 'b';
+    out[n++] = '\'';
+    for (i = 0; i < len; i++) {
+        unsigned char c = s[i];
+        if (c == '\\' || c == '\'') {
+            out[n++] = '\\';
+            out[n++] = (char)c;
+        } else if (c == '\t') {
+            out[n++] = '\\';
+            out[n++] = 't';
+        } else if (c == '\n') {
+            out[n++] = '\\';
+            out[n++] = 'n';
+        } else if (c == '\r') {
+            out[n++] = '\\';
+            out[n++] = 'r';
+        } else if (c >= 0x20 && c < 0x7F) {
+            out[n++] = (char)c;
+        } else {
+            static const char hex[] = "0123456789abcdef";
+            out[n++] = '\\';
+            out[n++] = 'x';
+            out[n++] = hex[c >> 4];
+            out[n++] = hex[c & 0x0F];
+        }
+    }
+    out[n++] = '\'';
+    return n;
+}
+
+/*
+ * Prepare a PHP string for the writer.  Valid UTF-8 is kept as its bytes,
+ * including NULs; anything else is written as a bytes literal.  A value
+ * longer than MAX_VALUE_REPR_LEN is clipped (on a character boundary when
+ * it is text) and `...` is appended.  Returns an emalloc'd buffer and its
+ * length; the caller efree()s it.
+ */
+static char *ct_prepare_string(const char *str, size_t len, size_t *out_len)
+{
+    const unsigned char *bytes = (const unsigned char *)str;
+    int text = ct_utf8_valid(bytes, len);
+    size_t keep = len;
+    int clipped = 0;
+    char *out;
+    size_t n;
+
+    if (text) {
+        keep = ct_utf8_clip(bytes, len, MAX_VALUE_REPR_LEN);
+        clipped = keep < len;
+        out = (char *)emalloc(keep + (clipped ? 3 : 0) + 1);
+        memcpy(out, str, keep);
+        n = keep;
+    } else {
+        if (keep > MAX_VALUE_REPR_LEN) {
+            keep = MAX_VALUE_REPR_LEN;
+            clipped = 1;
+        }
+        out = (char *)emalloc(4 * keep + 4 + (clipped ? 3 : 0) + 1);
+        n = ct_bytes_repr(bytes, keep, out);
+    }
+    if (clipped) {
+        out[n++] = '.';
+        out[n++] = '.';
+        out[n++] = '.';
+    }
+    out[n] = '\0';
+    *out_len = n;
+    return out;
+}
+
+/* Record a Raw value whose payload may contain NULs.  The C-string entry
+ * points stop at the first NUL; the encoder takes a pointer and a length. */
+static void ct_register_raw_n(TraceWriterHandle *writer, const char *name,
+                              const char *repr, size_t repr_len,
+                              int type_kind, const char *type_name, int is_return)
+{
+    size_t type_id = trace_writer_ensure_type_id(writer, type_kind, type_name);
+    value_encoder_t enc = ct_value_encoder_new();
+    const uint8_t *cbor = NULL;
+    size_t cbor_len = 0;
+
+    if (enc && ct_value_write_raw(enc, (const uint8_t *)repr, repr_len, type_id) == 0) {
+        cbor = ct_value_get_bytes(enc, &cbor_len);
+    }
+    if (cbor && cbor_len > 0) {
+        if (is_return) {
+            trace_writer_register_return_cbor(writer, cbor, cbor_len);
+        } else {
+            trace_writer_register_variable_cbor(writer, name, cbor, cbor_len);
+        }
+    } else if (is_return) {
+        trace_writer_register_return(writer);
+    }
+    if (enc) ct_value_encoder_free(enc);
+}
+
+static void ct_register_php_string(TraceWriterHandle *writer, const char *name,
+                                   zval *val, int is_return)
+{
+    size_t repr_len = 0;
+    char *repr = ct_prepare_string(Z_STRVAL_P(val), Z_STRLEN_P(val), &repr_len);
+    ct_register_raw_n(writer, name, repr, repr_len, TK_STRING, "string", is_return);
+    efree(repr);
+}
+
 /* Serialize a zval into a trace variable record.  A reference (a by-ref
  * parameter, a `global` or `static` binding, a by-ref closure capture) is
  * recorded as the value it refers to. */
@@ -256,23 +424,9 @@ static void serialize_zval(TraceWriterHandle *writer, const char *name, zval *va
         trace_writer_register_variable_raw(writer, name, buf, TK_FLOAT, "float");
         break;
     }
-    case IS_STRING: {
-        const char *str = Z_STRVAL_P(val);
-        size_t len = Z_STRLEN_P(val);
-        if (len <= MAX_VALUE_REPR_LEN) {
-            trace_writer_register_variable_raw(writer, name, str, TK_STRING, "string");
-        } else {
-            /* Truncate long strings */
-            char buf[MAX_VALUE_REPR_LEN + 4];
-            memcpy(buf, str, MAX_VALUE_REPR_LEN);
-            buf[MAX_VALUE_REPR_LEN] = '.';
-            buf[MAX_VALUE_REPR_LEN + 1] = '.';
-            buf[MAX_VALUE_REPR_LEN + 2] = '.';
-            buf[MAX_VALUE_REPR_LEN + 3] = '\0';
-            trace_writer_register_variable_raw(writer, name, buf, TK_STRING, "string");
-        }
+    case IS_STRING:
+        ct_register_php_string(writer, name, val, 0);
         break;
-    }
     case IS_ARRAY: {
         char buf[64];
         snprintf(buf, sizeof(buf), "Array(%d)", zend_hash_num_elements(Z_ARRVAL_P(val)));
@@ -323,22 +477,9 @@ static void serialize_return_zval(TraceWriterHandle *writer, zval *val)
         trace_writer_register_return_raw(writer, buf, TK_FLOAT, "float");
         break;
     }
-    case IS_STRING: {
-        const char *str = Z_STRVAL_P(val);
-        size_t len = Z_STRLEN_P(val);
-        if (len <= MAX_VALUE_REPR_LEN) {
-            trace_writer_register_return_raw(writer, str, TK_STRING, "string");
-        } else {
-            char buf[MAX_VALUE_REPR_LEN + 4];
-            memcpy(buf, str, MAX_VALUE_REPR_LEN);
-            buf[MAX_VALUE_REPR_LEN] = '.';
-            buf[MAX_VALUE_REPR_LEN + 1] = '.';
-            buf[MAX_VALUE_REPR_LEN + 2] = '.';
-            buf[MAX_VALUE_REPR_LEN + 3] = '\0';
-            trace_writer_register_return_raw(writer, buf, TK_STRING, "string");
-        }
+    case IS_STRING:
+        ct_register_php_string(writer, NULL, val, 1);
         break;
-    }
     case IS_ARRAY: {
         char buf[64];
         snprintf(buf, sizeof(buf), "Array(%d)", zend_hash_num_elements(Z_ARRVAL_P(val)));
@@ -461,6 +602,7 @@ static uint32_t ct_resume_line(zend_execute_data *execute_data, uint32_t fallbac
         return op->lineno;
     }
     if (op > first && ((op - 1)->opcode == ZEND_YIELD ||
+                       (op - 1)->opcode == ZEND_YIELD_FROM ||
                        (op - 1)->opcode == ZEND_GENERATOR_CREATE)) {
         return (op - 1)->lineno;
     }
@@ -614,8 +756,11 @@ static void codetracer_execute_ex(zend_execute_data *execute_data)
         } else if (generator && !generator->execute_data) {
             /* The frame is freed: the generator returned. */
             serialize_return_zval(trace_writer, &generator->retval);
-        } else if (generator &&
-                   generator->execute_data->opline->opcode == ZEND_YIELD_FROM) {
+        } else if (generator && generator->execute_data &&
+                   generator->execute_data->opline &&
+                   (generator->execute_data->opline->opcode == ZEND_YIELD_FROM ||
+                    (generator->execute_data->opline > generator->execute_data->func->op_array.opcodes &&
+                     (generator->execute_data->opline - 1)->opcode == ZEND_YIELD_FROM))) {
             /* Suspended at `yield from`: the stretch handed over to its
              * delegate and yielded nothing itself.  A delegate generator's
              * values are its own stretches' returns; an array's are produced
@@ -874,7 +1019,10 @@ static void ct_worker_open(const char *program)
      * the layout `ct print --full` decodes directly. */
     trace_writer = trace_writer_new(program, FMT_CTFS);
     if (!trace_writer) {
-        ct_debug("trace_writer_new failed: %s", trace_writer_last_error());
+        const char *err = trace_writer_last_error();
+        snprintf(ct_open_error, sizeof(ct_open_error), "%s",
+                 err && err[0] ? err : "trace_writer_new failed");
+        ct_debug("trace_writer_new failed: %s", ct_open_error);
         return;
     }
 
@@ -884,8 +1032,10 @@ static void ct_worker_open(const char *program)
      * the container on close. */
     snprintf(path_buf, sizeof(path_buf), "%s/trace.bin", trace_dir);
     if (trace_writer_begin_events(trace_writer, path_buf) != 0) {
-        ct_debug("begin_events(%s) failed: %s", path_buf,
-                 trace_writer_last_error());
+        const char *err = trace_writer_last_error();
+        snprintf(ct_open_error, sizeof(ct_open_error), "%s",
+                 err && err[0] ? err : "trace_writer_begin_events failed");
+        ct_debug("begin_events(%s) failed: %s", path_buf, ct_open_error);
         trace_writer_free(trace_writer);
         trace_writer = NULL;
         return;
@@ -916,6 +1066,7 @@ static void ct_worker_open(const char *program)
 
     ct_state->owner_pid = getpid();
     ct_state->writer_ready = 1;
+    ct_open_error[0] = '\0';
     ct_debug("writer open: program=%s dir=%s", program, trace_dir);
     ct_state->next_span_id = 1;
     tracing_enabled = 1;
@@ -1735,7 +1886,21 @@ PHP_RINIT_FUNCTION(codetracer)
         ct_worker_open(program);
     }
 
-    if (!trace_writer) return SUCCESS;
+    /* The user asked for a recording.  If the writer could not be opened,
+     * refuse the same way OPcache does: a reason on stderr, request startup
+     * fails, and PHP ends a CLI process with status 1.  A worker that serves
+     * several requests tries again on the next request; that request is
+     * refused too for as long as the open still fails, so no request runs
+     * unrecorded. */
+    if (!trace_writer) {
+        fprintf(stderr,
+                "codetracer: refusing to record: could not open the recording: %s\n",
+                ct_open_error[0] ? ct_open_error : "the trace writer was not opened");
+        fflush(stderr);
+        tracing_enabled = 0;
+        ct_state->writer_busy = 0;
+        return FAILURE;
+    }
 
     /* Every request, not only the first: Zend resets the forwarding table at
      * each request start.  See ct_arm_shutdown_signals(). */
