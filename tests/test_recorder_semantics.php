@@ -238,6 +238,83 @@ ct_assert_eq(
         $proj['Return'] ?? []),
     'non_text: the return value is the bytes literal the other recorders write');
 
+echo "\n-- a clip at 1024 looks only at the kept prefix, including a cut character\n";
+// Checking the whole string for UTF-8 made a loop over a 1 MB value walk
+// every byte at every statement.  Only the kept prefix is text or not; a
+// character the 1024-byte limit cuts still counts as text.  A later invalid
+// byte must not change the recorded prefix, and the recorded sizes of a
+// 1025-byte string and a 1 MB string must match.
+[$proj] = ct_record_source('utf8_kept_prefix', <<<'PHP'
+<?php
+function prefixes(): string {
+    $short = str_repeat("a", 1025);
+    $long = str_repeat("a", 1024) . "\xff" . str_repeat("z", 1000000);
+    $cut = str_repeat("a", 1023) . "é" . "\xff" . str_repeat("z", 10000);
+    $bad = "\xff" . str_repeat("a", 2000);
+    return $short;
+}
+$r = [prefixes()];
+PHP);
+$last = array_values(array_filter($proj['Step'] ?? [],
+    fn($s) => $s['function'] === 'prefixes' && $s['line'] === 7));
+ct_assert_eq(1, count($last), 'utf8_kept_prefix: one step at the return statement');
+$recorded = [];
+foreach (($last[0]['vars'] ?? []) as $v) {
+    $recorded[$v['name']] = ct_value_brief($v['value']);
+}
+$shortRepr = $recorded['short'][1] ?? null;
+$longRepr = $recorded['long'][1] ?? null;
+ct_assert_eq(['Raw', str_repeat('a', 1024) . '...'], $recorded['short'] ?? null,
+    'utf8_kept_prefix: a 1025-byte ASCII string is clipped to 1024 plus ...');
+ct_assert_eq(['Raw', str_repeat('a', 1024) . '...'], $recorded['long'] ?? null,
+    'utf8_kept_prefix: a 1 MB string whose kept prefix is text is recorded as that text');
+ct_assert_eq(['Raw', str_repeat('a', 1023) . '...'], $recorded['cut'] ?? null,
+    'utf8_kept_prefix: a character the 1024-byte limit cuts still records as text');
+ct_assert_true(is_string($recorded['bad'][1] ?? null) && str_starts_with($recorded['bad'][1], "b'"),
+    'utf8_kept_prefix: invalid bytes inside the kept prefix are a bytes literal',
+    'bad was: ' . json_encode($recorded['bad'] ?? null));
+ct_assert_eq(
+    [strlen((string)$shortRepr), strlen((string)$shortRepr)],
+    [strlen((string)$shortRepr), strlen((string)$longRepr)],
+    'utf8_kept_prefix: the 1025-byte and 1 MB recordings keep the same prefix size');
+
+echo "\n-- exception messages and stdout keep NULs and do not put invalid UTF-8 in the recording\n";
+[$proj, $doc, $rec] = ct_record_source('event_bytes', <<<'PHP'
+<?php
+function shout(): void {
+    echo "ab\0cd";
+    echo "\xff\xfe";
+    throw new RuntimeException("ab\0cd\xff");
+}
+try { shout(); } catch (RuntimeException $e) { }
+PHP);
+$jsonPath = $rec['traceDir'] . '/events.json';
+$rawJson = is_file($jsonPath) ? file_get_contents($jsonPath) : '';
+ct_assert_true($rawJson !== '' && mb_check_encoding($rawJson, 'UTF-8'),
+    'event_bytes: ct-print --full output is valid UTF-8',
+    'events.json is missing or not UTF-8');
+$decoded = json_decode($rawJson, true);
+ct_assert_true(is_array($decoded),
+    'event_bytes: ct-print --full output is valid JSON',
+    'json_decode failed: ' . json_last_error_msg());
+ct_assert_eq(
+    [
+        [0, 'stdout', "b'ab\\x00cd'"],
+        [0, 'stdout', "b'\\xff\\xfe'"],
+        [11, '', "b'ab\\x00cd\\xff'"],
+    ],
+    array_map(fn($e) => [$e['kind'], $e['metadata'], $e['content']], $proj['Event'] ?? []),
+    'event_bytes: stdout and the Error event keep the prepared bytes');
+ct_assert_eq([['RuntimeException', "b'ab\\x00cd\\xff'", 'shout:5']],
+    array_map(fn($r) => [$r['type'], $r['message'], $r['function'] . ':' . $r['line']], $proj['Raise'] ?? []),
+    'event_bytes: the Raise message is the prepared bytes');
+$shoutExit = null;
+foreach ($proj['Return'] ?? [] as $r) {
+    if ($r['function'] === 'shout') $shoutExit = $r['exception'];
+}
+ct_assert_eq(['Error', "b'ab\\x00cd\\xff'"], ct_value_brief($shoutExit),
+    'event_bytes: the exception exit carries the prepared message');
+
 // ---------------------------------------------------------------------------
 // Exceptions
 // ---------------------------------------------------------------------------
@@ -375,6 +452,45 @@ ct_assert_eq(
     [['Raw', 'Generator {}'], ['None', null], ['Int', 3], ['None', null], ['Raw', 'null']],
     $retsOf('outer'),
     'yield_from: outer\'s delegating stretches return no value; `yield $v` returns 3');
+
+echo "\n-- `yield yield from` keeps the yielded values\n";
+[$proj] = ct_record_source('yield_yield_from', <<<'PHP'
+<?php
+function inner(): Generator { yield 1; return 9; }
+function outer(): Generator {
+    yield yield from inner();
+}
+$out = [];
+foreach (outer() as $x) { $out[] = $x; }
+PHP);
+$retsOf = fn(string $fn) => array_values(array_map(fn($r) => ct_value_brief($r['return_value']),
+    array_filter($proj['Return'], fn($r) => $r['function'] === $fn)));
+ct_assert_eq(
+    [['Raw', 'Generator {}'], ['None', null], ['Int', 9], ['Raw', 'null']],
+    $retsOf('outer'),
+    'yield_yield_from: outer yields nothing while delegating, then yields the delegate return 9');
+
+echo "\n-- `yield from yield \$x` keeps the inner yield's value\n";
+[$proj] = ct_record_source('yield_from_yield', <<<'PHP'
+<?php
+function g(): Generator {
+    $x = [7, 8];
+    yield from yield $x;
+}
+$gen = g();
+$got = [$gen->current()];
+$gen->send([7, 8]);
+while ($gen->valid()) {
+    $got[] = $gen->current();
+    $gen->send(null);
+}
+PHP);
+$retsOf = fn(string $fn) => array_values(array_map(fn($r) => ct_value_brief($r['return_value']),
+    array_filter($proj['Return'], fn($r) => $r['function'] === $fn)));
+ct_assert_eq(
+    [['Raw', 'Generator {}'], ['Raw', 'Array(2)'], ['None', null], ['Raw', 'null']],
+    $retsOf('g'),
+    'yield_from_yield: the inner `yield $x` returns the array; the yield-from stretch yields nothing');
 
 echo "\n-- a yield whose value is unused delivers nothing\n";
 [$proj] = ct_record_source('yield_unused', <<<'PHP'

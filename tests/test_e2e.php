@@ -1061,9 +1061,9 @@ foreach (['' => [], ', program named up front' => ['CODETRACER_PROGRAM' => 'flow
         "unopened recording$variant: the program does not run");
 }
 
-// A worker that serves several requests: each request that cannot open the
-// recording is refused, including a later one.  php -S is one worker.
-echo "\n==> php -S refuses every request when the recording cannot be opened\n";
+// PHP ends the process when a module fails request startup, so a worker
+// that cannot open the recording does not serve a later request.
+echo "\n==> php -S ends when the recording cannot be opened\n";
 $serverDir = sys_get_temp_dir() . '/ct_php_refuse_server_' . bin2hex(random_bytes(6));
 mkdir($serverDir, 0755, true);
 $router = $serverDir . '/router.php';
@@ -1094,27 +1094,32 @@ for ($i = 0; $i < 50; $i++) {
     usleep(50000);
 }
 ct_assert_true($ready, 'php -S refuse: the server accepted a TCP connection');
-$bodies = [];
-$codes = [];
-for ($n = 1; $n <= 2; $n++) {
-    $ctx = stream_context_create(['http' => ['timeout' => 2, 'ignore_errors' => true]]);
-    $body = @file_get_contents("http://127.0.0.1:$port/", false, $ctx);
-    $bodies[] = $body === false ? '' : $body;
-    $codes[] = $http_response_header[0] ?? '';
+$ctx = stream_context_create(['http' => ['timeout' => 2, 'ignore_errors' => true]]);
+$body = @file_get_contents("http://127.0.0.1:$port/", false, $ctx);
+$body = $body === false ? '' : $body;
+$exited = false;
+for ($i = 0; $i < 50; $i++) {
+    $status = proc_get_status($serverProc);
+    if (!$status['running']) { $exited = true; break; }
+    usleep(50000);
 }
-proc_terminate($serverProc);
+if (!$exited) proc_terminate($serverProc);
 fclose($serverPipes[1]);
 $serverErr = stream_get_contents($serverPipes[2]);
 fclose($serverPipes[2]);
 proc_close($serverProc);
-ct_assert_true($bodies[0] !== "ok\n",
+ct_assert_true($body !== "ok\n",
     'php -S refuse: the first request does not run the program',
-    'body was: ' . json_encode($bodies[0]));
-ct_assert_true($bodies[1] !== "ok\n",
-    'php -S refuse: a later request does not run the program either',
-    'body was: ' . json_encode($bodies[1]));
+    'body was: ' . json_encode($body));
+ct_assert_true($exited,
+    'php -S refuse: failed request startup ends the worker',
+    'the php -S process was still running');
 ct_assert_true(str_contains($serverErr, 'codetracer:'),
     'php -S refuse: the worker printed a recorder reason',
+    'stderr was: ' . $serverErr);
+ct_assert_true(str_contains($serverErr, 'request_startup() for codetracer module failed')
+        || str_contains($serverErr, 'could not open the recording'),
+    'php -S refuse: PHP reports the failed request startup',
     'stderr was: ' . $serverErr);
 
 // =========================================================================
@@ -1141,9 +1146,20 @@ mkdir($scriptOut, 0755, true);
 ct_assert_eq(0, $scriptStatus, 'run_with_tracing: exit status 0 when the extension loads');
 ct_assert_eq("loaded\n", $scriptStdout, 'run_with_tracing: the extension is loaded');
 $scriptCts = glob($scriptOut . '/*/*.ct') ?: [];
-ct_assert_true(count($scriptCts) >= 1,
-    'run_with_tracing: this run wrote a recording',
-    'stderr was: ' . $scriptStderr);
+ct_assert_eq(1, count($scriptCts),
+    'run_with_tracing: this run wrote exactly one recording');
+if (count($scriptCts) === 1) {
+    $scriptTraceDir = dirname($scriptCts[0]);
+    $scriptEvents = ct_decode_events($scriptTraceDir);
+    $scriptProj = ct_project($scriptEvents);
+    $scriptPaths = $scriptProj['Path'] ?? [];
+    ct_assert_true(in_array($hello, $scriptPaths, true),
+        'run_with_tracing: the recording is of the program, not the load probe',
+        'paths=' . json_encode($scriptPaths));
+} else {
+    ct_fail('run_with_tracing: the recording is of the program, not the load probe',
+        'expected one container, got ' . count($scriptCts));
+}
 
 [$missingStatus, $missingStdout, $missingStderr] = ct_boundary_run(
     ['bash', $traceScript, $hello],
